@@ -1,23 +1,32 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="300" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#0E1116"/>
-      <stop offset="1" stop-color="#121820"/>
+      <stop offset="0" stop-color="#050608"/>
+      <stop offset="0.6" stop-color="#0D1017"/>
+      <stop offset="1" stop-color="#141923"/>
+    </linearGradient>
+    <linearGradient id="iconBg" x1="0" y1="0" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1B2029"/>
+      <stop offset="1" stop-color="#101319"/>
+    </linearGradient>
+    <linearGradient id="emblem" x1="32" y1="28" x2="76" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F5F7FA"/>
+      <stop offset="1" stop-color="#B8C3D2"/>
     </linearGradient>
   </defs>
 
-  <rect width="1200" height="300" fill="url(#bg)"/>
+  <rect width="1200" height="300" rx="20" fill="url(#bg)"/>
+  <rect x="0.5" y="0.5" width="1199" height="299" rx="19.5" fill="none" stroke="#222834"/>
 
-  <!-- App icon, reusing the exact geometry from
-       app/src/main/res/drawable/ic_launcher_foreground.xml, scaled up -->
-  <g transform="translate(90,54) scale(1.75)">
-    <rect x="0" y="0" width="108" height="108" rx="24" fill="#131a20"/>
-    <path fill="#0A0F12" d="M32,34 L76,34 A5,5 0 0 1 81,39 L81,65 A5,5 0 0 1 76,70 L32,70 A5,5 0 0 1 27,65 L27,39 A5,5 0 0 1 32,34 Z"/>
-    <path fill="#0A0F12" d="M49,70 L59,70 L63,78 L45,78 Z"/>
-    <path fill="#36C9C6" d="M48,44 L64,52 L48,60 Z"/>
+  <!-- AuroLink emblem matching ic_aurolink_monochrome.xml -->
+  <g transform="translate(88,54) scale(1.78)">
+    <rect x="0" y="0" width="108" height="108" rx="26" fill="url(#iconBg)" stroke="#2A3140" stroke-width="1"/>
+    <path fill="url(#emblem)" d="M54,28 L76,50 L70.5,50 L54,33.5 L37.5,50 L32,50 Z"/>
+    <path fill="url(#emblem)" fill-rule="evenodd" d="M54,42 L71,59 L54,76 L37,59 Z M54,49.5 L44.5,59 L54,68.5 L63.5,59 Z"/>
+    <circle cx="54" cy="59" r="3.4" fill="#34D399"/>
   </g>
 
-  <text x="330" y="150" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="72" font-weight="600" fill="#F2F5F7">CarAALink</text>
-  <text x="332" y="196" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="26" fill="#9AA7B2">Your phone, as the head unit.</text>
-  <text x="332" y="232" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#5F6B76">CarbitLink mirroring  ·  Android Auto receiver</text>
+  <text x="334" y="146" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="74" font-weight="700" fill="#F5F7FA" letter-spacing="-1">AuroLink</text>
+  <text x="336" y="196" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="25" fill="#B6C0CE">Полноэкранный Android Auto по USB без адаптера</text>
+  <text x="336" y="234" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#6F7B8B">Прямой поток H.264 60 к/с  ·  CarbitLink / EasyConnection  ·  Android 10+</text>
 </svg>

@@ -1,7 +1,7 @@
 # AuroLink — Android Auto по USB для магнитол с CarbitLink
 
 <p align="center">
-  <img src="docs/readme/banner.svg" alt="AuroLink" width="100%" />
+  <img src="docs/readme/aurolink-banner.svg" alt="AuroLink" width="100%" />
 </p>
 
 **AuroLink** — бесплатное Android-приложение с открытым исходным кодом, которое заменяет внешний USB-адаптер CarbitLink / EasyConnection. Вы подключаете телефон обычным USB-кабелем к штатной магнитоле автомобиля и получаете **настоящий полноэкранный Android Auto** (Яндекс Навигатор, 2ГИС, Google Карты, Spotify, Яндекс Музыка, звонки и голосовое управление).

@@ -148,10 +148,12 @@ class DiagnosticLogger(
     }
 
     companion object {
-        private const val MAX_BYTES_PER_FILE = 4L * 1024 * 1024 // 4 MiB, then roll over
-        private const val MAX_LOG_FILES = 5
-        private const val MAX_REPORT_FILES = 3
-        private const val MAX_REPORT_LOG_BYTES = 6L * 1024 * 1024 // cap merged report to 6 MiB for fast sharing
+        private const val MAX_BYTES_PER_FILE = 2L * 1024 * 1024 // 2 MiB, then roll over
+        private const val MAX_LOG_FILES = 3
+        private const val MAX_REPORT_FILES = 1
+        private const val MAX_REPORT_LOG_BYTES = 3L * 1024 * 1024 // cap merged report to 3 MiB for fast sharing
+        internal const val MAX_LOG_AGE_MS = 3L * 24 * 60 * 60 * 1000 // auto-expire logs older than 3 days
+        internal const val MAX_REPORT_AGE_MS = 24L * 60 * 60 * 1000 // auto-expire exported reports older than 24h
         private const val MAX_QUEUE_CAPACITY = 4096
         private const val MAX_RING_LINES = 400
         private val TIMESTAMP_FORMAT = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US)
@@ -185,24 +187,63 @@ class DiagnosticLogger(
             return File(base, "logs").apply { mkdirs() }
         }
 
-        private fun pruneOldFiles(dir: File, keep: File) = synchronized(reportLock) {
+        private fun pruneOldFiles(dir: File, keep: File?, nowMs: Long = System.currentTimeMillis()) = synchronized(reportLock) {
             val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") } ?: return
-            if (files.size <= MAX_LOG_FILES) return
-            files.sortedBy { it.lastModified() }
+            val remaining = mutableListOf<File>()
+            for (file in files) {
+                if (file != keep && nowMs - file.lastModified() > MAX_LOG_AGE_MS) {
+                    runCatching { file.delete() }
+                } else {
+                    remaining += file
+                }
+            }
+            if (remaining.size <= MAX_LOG_FILES) return
+            remaining.sortedBy { it.lastModified() }
                 .filter { it != keep }
-                .take((files.size - MAX_LOG_FILES).coerceAtLeast(0))
+                .take((remaining.size - MAX_LOG_FILES).coerceAtLeast(0))
                 .forEach { runCatching { it.delete() } }
         }
 
-        private fun pruneOldReports(dir: File, keep: File) = synchronized(reportLock) {
+        private fun pruneOldReports(dir: File, keep: File?, nowMs: Long = System.currentTimeMillis()) = synchronized(reportLock) {
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }
+                ?.forEach { runCatching { it.delete() } }
+
             val reports = dir.listFiles { f ->
                 f.isFile && f.name.startsWith("aurolink-report-") && f.name.endsWith(".txt")
             } ?: return
-            if (reports.size <= MAX_REPORT_FILES) return
-            reports.sortedBy { it.lastModified() }
+            val remaining = mutableListOf<File>()
+            for (report in reports) {
+                if (report != keep && nowMs - report.lastModified() > MAX_REPORT_AGE_MS) {
+                    runCatching { report.delete() }
+                } else {
+                    remaining += report
+                }
+            }
+            if (remaining.size <= MAX_REPORT_FILES) return
+            remaining.sortedBy { it.lastModified() }
                 .filter { it != keep }
-                .take((reports.size - MAX_REPORT_FILES).coerceAtLeast(0))
+                .take((remaining.size - MAX_REPORT_FILES).coerceAtLeast(0))
                 .forEach { runCatching { it.delete() } }
+        }
+
+        /**
+         * Asynchronously removes expired logs (>3 days), expired exported reports (>24h),
+         * excess rotated files, and any orphaned temporary files so storage stays tightly bounded.
+         */
+        fun pruneStaleFiles(context: Context, nowMs: Long = System.currentTimeMillis()) {
+            val appCtx = context.applicationContext ?: context
+            writer.execute {
+                runCatching { pruneStaleFilesNow(appCtx, nowMs) }
+            }
+        }
+
+        internal fun pruneStaleFilesNow(context: Context, nowMs: Long = System.currentTimeMillis()) {
+            val appCtx = context.applicationContext ?: context
+            val dir = logDir(appCtx)
+            synchronized(reportLock) {
+                pruneOldFiles(dir, currentFileRef, nowMs)
+                pruneOldReports(dir, keep = null, nowMs = nowMs)
+            }
         }
 
         private fun currentFile(context: Context): File {

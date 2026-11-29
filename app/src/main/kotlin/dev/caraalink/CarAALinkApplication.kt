@@ -28,6 +28,8 @@ class CarAALinkApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         RussianLocale.applyApplicationLocale(this)
+        DiagnosticLogger.pruneStaleFiles(this)
+        dev.caraalink.update.UpdateChecker.pruneOldDownloads(this)
         installCrashLogger()
         startSelfLogcatCapture()
         // Carry a previous crash's full trace into THIS launch's own log
@@ -90,7 +92,9 @@ class CarAALinkApplication : Application() {
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                     while (true) {
                         val line = reader.readLine() ?: break
-                        logger.log(line)
+                        if (shouldPersistLogcatLine(line, dev.caraalink.settings.AppSettings.debugMode(this))) {
+                            logger.log(line)
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -103,5 +107,35 @@ class CarAALinkApplication : Application() {
 
     companion object {
         private const val TAG = "CarAALinkApplication"
+
+        /**
+         * In normal release usage (`debugMode == false`), skip noisy system V/D/I logcat chatter
+         * (HWUI, gralloc, ViewRootImpl) and keep only warnings/errors/fatals so phone storage
+         * stays clean. Structured [DiagnosticLogger.log] events and crashes are still recorded.
+         * Toggling Debug Mode on immediately captures full threadtime logcat without restarting.
+         */
+        internal fun shouldPersistLogcatLine(line: String, debugMode: Boolean): Boolean {
+            if (debugMode) return true
+            val level = parseThreadtimeLevel(line) ?: return false
+            return level == 'W' || level == 'E' || level == 'F' || level == 'A'
+        }
+
+        private fun parseThreadtimeLevel(line: String): Char? {
+            // Format: "MM-DD HH:MM:SS.mmm  PID  TID L Tag: message"
+            var index = 0
+            val len = line.length
+            var tokenIndex = 0
+            while (index < len) {
+                while (index < len && line[index] == ' ') index++
+                if (index >= len) return null
+                val start = index
+                while (index < len && line[index] != ' ') index++
+                if (tokenIndex == 4) {
+                    return if (index - start == 1) line[start] else null
+                }
+                tokenIndex++
+            }
+            return null
+        }
     }
 }

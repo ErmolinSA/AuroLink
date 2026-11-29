@@ -142,10 +142,84 @@ class DebugModeAndReportTest {
         assertEquals(8, reports.size)
         assertEquals(8, reports.map { it.name }.toSet().size)
         val retained = reports.filter { it.exists() }
-        assertTrue(retained.isNotEmpty())
-        assertTrue(retained.size <= 3)
+        assertEquals(1, retained.size)
         assertTrue(retained.all { it.length() > 0L })
         assertTrue(retained.all { it.readText().contains("concurrent report body") })
+    }
+
+    @Test
+    fun `pruneStaleFilesNow removes expired logs, expired reports, temp files, and excess files`() {
+        val app = RuntimeEnvironment.getApplication()
+        val logDir = java.io.File(app.filesDir, "logs").apply { mkdirs() }
+        val now = 1_800_000_000_000L
+
+        val oldLog = java.io.File(logDir, "caraalink-old.log").apply {
+            writeText("stale log")
+            setLastModified(now - DiagnosticLogger.MAX_LOG_AGE_MS - 60_000L)
+        }
+        val freshLog1 = java.io.File(logDir, "caraalink-fresh-1.log").apply {
+            writeText("fresh 1")
+            setLastModified(now - 4_000L)
+        }
+        val freshLog2 = java.io.File(logDir, "caraalink-fresh-2.log").apply {
+            writeText("fresh 2")
+            setLastModified(now - 3_000L)
+        }
+        val freshLog3 = java.io.File(logDir, "caraalink-fresh-3.log").apply {
+            writeText("fresh 3")
+            setLastModified(now - 2_000L)
+        }
+        val freshLog4 = java.io.File(logDir, "caraalink-fresh-4.log").apply {
+            writeText("fresh 4")
+            setLastModified(now - 1_000L)
+        }
+
+        val oldReport = java.io.File(logDir, "aurolink-report-old.txt").apply {
+            writeText("stale report")
+            setLastModified(now - DiagnosticLogger.MAX_REPORT_AGE_MS - 60_000L)
+        }
+        val freshReport1 = java.io.File(logDir, "aurolink-report-fresh-1.txt").apply {
+            writeText("fresh report 1")
+            setLastModified(now - 2_000L)
+        }
+        val freshReport2 = java.io.File(logDir, "aurolink-report-fresh-2.txt").apply {
+            writeText("fresh report 2")
+            setLastModified(now - 1_000L)
+        }
+        val orphanTmp = java.io.File(logDir, ".aurolink-report-orphan.txt.tmp").apply {
+            writeText("partial")
+            setLastModified(now - 500L)
+        }
+
+        DiagnosticLogger.pruneStaleFilesNow(app, now)
+
+        assertFalse("expired log should be deleted", oldLog.exists())
+        assertFalse("oldest excess fresh log should be deleted", freshLog1.exists())
+        assertTrue("3 newest logs should stay", freshLog2.exists() && freshLog3.exists() && freshLog4.exists())
+
+        assertFalse("expired report should be deleted", oldReport.exists())
+        assertFalse("older excess report should be deleted", freshReport1.exists())
+        assertTrue("newest fresh report should stay", freshReport2.exists())
+        assertFalse("orphaned tmp file should be deleted", orphanTmp.exists())
+    }
+
+    @Test
+    fun `self logcat filter drops verbose chatter when debug mode is off and keeps warnings and errors`() {
+        val infoNoise = "11-29 12:23:18.456 12345 12346 I VRI[MainActivity]: reportDrawFinished"
+        val debugNoise = "11-29 12:23:18.457 12345 12346 D qdgralloc: GetGpuPixelFormat"
+        val warnLine = "11-29 12:23:18.458 12345 12346 W CarSession: USB read retry"
+        val errorLine = "11-29 12:23:18.459 12345 12346 E AndroidRuntime: FATAL EXCEPTION"
+        val bannerLine = "--------- beginning of main"
+
+        assertFalse(dev.caraalink.CarAALinkApplication.shouldPersistLogcatLine(infoNoise, debugMode = false))
+        assertFalse(dev.caraalink.CarAALinkApplication.shouldPersistLogcatLine(debugNoise, debugMode = false))
+        assertFalse(dev.caraalink.CarAALinkApplication.shouldPersistLogcatLine(bannerLine, debugMode = false))
+        assertTrue(dev.caraalink.CarAALinkApplication.shouldPersistLogcatLine(warnLine, debugMode = false))
+        assertTrue(dev.caraalink.CarAALinkApplication.shouldPersistLogcatLine(errorLine, debugMode = false))
+
+        assertTrue(dev.caraalink.CarAALinkApplication.shouldPersistLogcatLine(infoNoise, debugMode = true))
+        assertTrue(dev.caraalink.CarAALinkApplication.shouldPersistLogcatLine(debugNoise, debugMode = true))
+        assertTrue(dev.caraalink.CarAALinkApplication.shouldPersistLogcatLine(warnLine, debugMode = true))
     }
 
     @Test

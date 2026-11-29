@@ -45,8 +45,32 @@ object UpdateChecker {
     private const val PREF_DOWNLOAD_PATH = "update_download_path"
     private const val PREF_DOWNLOAD_TITLE = "update_download_title"
     private const val AUTO_CHECK_COOLDOWN_MS = 6L * 60 * 60 * 1000 // 6 hours
+    private const val STALE_APK_AGE_MS = 24L * 60 * 60 * 1000 // 24 hours
     const val EXTRA_CHECK_UPDATE = "dev.caraalink.extra.CHECK_UPDATE"
     const val EXTRA_INSTALL_DOWNLOADED_UPDATE = "dev.caraalink.extra.INSTALL_DOWNLOADED_UPDATE"
+
+    /** Removes leftover downloaded update APKs so they don't linger in app storage after install. */
+    fun pruneOldDownloads(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        val appContext = context.applicationContext
+        Thread({
+            runCatching {
+                val baseDir = appContext.getExternalFilesDir(null) ?: return@runCatching
+                val dir = File(baseDir, "updates")
+                if (!dir.isDirectory) return@runCatching
+                val activePath = androidx.preference.PreferenceManager
+                    .getDefaultSharedPreferences(appContext)
+                    .getString(PREF_DOWNLOAD_PATH, null)
+                dir.listFiles { f -> f.isFile && f.name.endsWith(".apk", ignoreCase = true) }
+                    ?.forEach { file ->
+                        val isActive = activePath != null && file.path == activePath
+                        val isExpired = nowMs - file.lastModified() > STALE_APK_AGE_MS
+                        if (!isActive || isExpired) {
+                            runCatching { file.delete() }
+                        }
+                    }
+            }
+        }, "UpdatePrune").apply { isDaemon = true }.start()
+    }
 
     @Volatile
     private var downloadInFlight = false

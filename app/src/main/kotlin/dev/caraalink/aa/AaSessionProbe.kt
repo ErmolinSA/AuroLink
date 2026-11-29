@@ -363,12 +363,23 @@ class AaSessionProbe(
     // and choppy audio were reported happening at the same time -- audio
     // feed() calls were queued on the SAME single mediaExecutor thread as
     // video decode, so a video backlog delayed audio right along with it.
-    // A separate thread means one falling behind can't stall the other.
-    private val audioExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "AaSessionProbe-audio").apply { isDaemon = true } }
+    // A separate thread at real-time audio priority means heavy navigation
+    // rendering or video bursts cannot starve music playback.
+    private val audioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
+            r.run()
+        }, "AaSessionProbe-audio").apply { isDaemon = true }
+    }
 
     // Dedicated thread for PCM guidance/system chimes so navigation prompts are
     // never delayed behind music AAC decoding.
-    private val guidanceExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "AaSessionProbe-guidance").apply { isDaemon = true } }
+    private val guidanceExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
+            r.run()
+        }, "AaSessionProbe-guidance").apply { isDaemon = true }
+    }
 
     /**
      * Sends one touch event on the INPUT_SOURCE channel: `InputReport{
@@ -454,7 +465,10 @@ class AaSessionProbe(
         logger.log("=== AA session probe ${config.host}:${config.port}")
         Log.i(TAG, "start")
         lastVideoFrameAt = SystemClock.elapsedRealtime()
-        val t = Thread({ run() }, "AaSessionProbe").apply { isDaemon = true }
+        val t = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+            run()
+        }, "AaSessionProbe").apply { isDaemon = true }
         worker = t
         active = this
         t.start()

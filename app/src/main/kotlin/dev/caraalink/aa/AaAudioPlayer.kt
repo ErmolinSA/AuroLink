@@ -12,6 +12,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import dev.caraalink.settings.AppSettings
 import java.nio.ByteBuffer
@@ -32,6 +33,8 @@ class AaAudioPlayer(
     companion object {
         private const val TAG = "AaAudioPlayer"
         private const val DUCKED_GAIN = 0.25f
+        internal const val PREBUFFER_MS = 200
+        internal const val REBUFFER_COOLDOWN_MS = 2_000L
 
         internal fun gainForDucked(ducked: Boolean): Float = if (ducked) DUCKED_GAIN else 1.0f
 
@@ -49,6 +52,9 @@ class AaAudioPlayer(
     private var released = false
     private val prebuffer = java.io.ByteArrayOutputStream()
     private var prebufferTargetBytes = 0
+    private var lastUnderrunCount = 0
+    private var lastRebufferAtMs = 0L
+    private var droppedInputFrames = 0L
     private val bufferInfo = MediaCodec.BufferInfo()
     private var lastCsd0: ByteArray? = null
     private val logger = dev.caraalink.diagnostics.DiagnosticLogger(appContext, "aa-audio")
@@ -97,13 +103,18 @@ class AaAudioPlayer(
         codec = c
         track = t
         trackStarted = false
+        lastUnderrunCount = safeUnderrunCount(t)
+        lastRebufferAtMs = 0L
         prebuffer.reset()
         prebufferTargetBytes = computePrebufferTarget(sampleRate, channelCount)
         registerDeviceCallbackIfNeeded()
     }
 
     private fun computePrebufferTarget(sr: Int, ch: Int): Int =
-        sr.coerceAtLeast(8000) * ch.coerceIn(1, 2) * 2 * 120 / 1000
+        sr.coerceAtLeast(8000) * ch.coerceIn(1, 2) * 2 * PREBUFFER_MS / 1000
+
+    private fun safeUnderrunCount(t: AudioTrack): Int =
+        runCatching { t.underrunCount }.getOrDefault(0)
 
     private fun createTrack(sr: Int, ch: Int): AudioTrack? {
         val channelMask = if (ch >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
@@ -151,8 +162,12 @@ class AaAudioPlayer(
         runCatching { failed.release() }
         track = null
         trackStarted = false
+        lastUnderrunCount = 0
         prebuffer.reset()
-        createTrack(sampleRate, channelCount)?.let { track = it }
+        createTrack(sampleRate, channelCount)?.let {
+            track = it
+            lastUnderrunCount = safeUnderrunCount(it)
+        }
     }
 
     private fun applyPreferredRoute(t: AudioTrack) {
@@ -243,6 +258,8 @@ class AaAudioPlayer(
             runCatching { t.flush() }
         }
         trackStarted = false
+        lastUnderrunCount = t?.let(::safeUnderrunCount) ?: 0
+        lastRebufferAtMs = 0L
         prebuffer.reset()
     }
 
@@ -250,9 +267,18 @@ class AaAudioPlayer(
     fun feed(aacFrame: ByteArray) {
         if (released) return
         val c = codec ?: return
-        var t = track ?: createTrack(sampleRate, channelCount)?.also { track = it } ?: return
+        var t = track ?: createTrack(sampleRate, channelCount)?.also {
+            track = it
+            lastUnderrunCount = safeUnderrunCount(it)
+        } ?: return
         try {
-            val inIndex = c.dequeueInputBuffer(10_000)
+            var inIndex = c.dequeueInputBuffer(10_000)
+            if (inIndex < 0) {
+                // Drain decoded PCM first so MediaCodec can recycle input buffers
+                // under heavy CPU/map load instead of silently dropping AAC frames.
+                t = drainOutputs(c, t) ?: return
+                inIndex = c.dequeueInputBuffer(20_000)
+            }
             if (inIndex >= 0) {
                 val buffer = c.getInputBuffer(inIndex) ?: return
                 buffer.clear()
@@ -262,80 +288,116 @@ class AaAudioPlayer(
                 } else {
                     c.queueInputBuffer(inIndex, 0, 0, 0, 0)
                 }
-            }
-            var outIndex = c.dequeueOutputBuffer(bufferInfo, 0)
-            while (outIndex >= 0 || outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    val fmt = c.outputFormat
-                    val newRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else sampleRate
-                    val newCh = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else channelCount
-                    if (newRate > 0 && newCh > 0 && (newRate != sampleRate || newCh != channelCount)) {
-                        logger.log("AA audio output format changed: ${sampleRate}Hz/${channelCount}ch -> ${newRate}Hz/${newCh}ch")
-                        sampleRate = newRate
-                        channelCount = newCh
-                        runCatching { t.stop() }
-                        runCatching { t.release() }
-                        val rebuilt = createTrack(newRate, newCh)
-                        track = rebuilt
-                        trackStarted = false
-                        prebuffer.reset()
-                        prebufferTargetBytes = computePrebufferTarget(newRate, newCh)
-                        t = rebuilt ?: return
-                    }
-                    outIndex = c.dequeueOutputBuffer(bufferInfo, 0)
-                    continue
+            } else {
+                droppedInputFrames++
+                if (droppedInputFrames == 1L || droppedInputFrames % 25L == 0L) {
+                    logger.log("AA audio: dropped AAC input frame (totalDrops=$droppedInputFrames)")
                 }
-                val out = c.getOutputBuffer(outIndex)
-                if (out != null && bufferInfo.size > 0) {
-                    out.position(bufferInfo.offset)
-                    out.limit(bufferInfo.offset + bufferInfo.size)
-                    val pcm = ByteArray(bufferInfo.size)
-                    out.get(pcm)
-                    if (!trackStarted) {
-                        prebuffer.write(pcm)
-                        if (prebuffer.size() >= prebufferTargetBytes) {
-                            val buffered = prebuffer.toByteArray()
-                            prebuffer.reset()
-                            // Non-blocking initial fill + play() before blocking remainder
-                            // guarantees AudioTrack.write() can never deadlock a stopped track.
-                            val written = t.write(buffered, 0, buffered.size, AudioTrack.WRITE_NON_BLOCKING)
-                            if (written == AudioTrack.ERROR_DEAD_OBJECT) {
-                                runCatching { c.releaseOutputBuffer(outIndex, false) }
-                                recoverDeadAudioTrack(t)
-                                return
-                            }
-                            t.play()
-                            trackStarted = true
-                            if (written >= 0 && written < buffered.size) {
-                                val rem = t.write(buffered, written, buffered.size - written)
-                                if (rem == AudioTrack.ERROR_DEAD_OBJECT) {
-                                    runCatching { c.releaseOutputBuffer(outIndex, false) }
-                                    recoverDeadAudioTrack(t)
-                                    return
-                                }
-                                if (rem < 0) Log.w(TAG, "AudioTrack remainder write error: $rem")
-                            } else if (written < 0) {
-                                Log.w(TAG, "AudioTrack initial write error: $written")
-                            }
-                        }
-                    } else {
-                        val written = t.write(pcm, 0, pcm.size)
-                        if (written == AudioTrack.ERROR_DEAD_OBJECT) {
-                            runCatching { c.releaseOutputBuffer(outIndex, false) }
-                            recoverDeadAudioTrack(t)
-                            return
-                        }
-                        if (written < 0) {
-                            Log.w(TAG, "AudioTrack write error: $written")
-                        }
-                    }
-                }
-                c.releaseOutputBuffer(outIndex, false)
-                outIndex = c.dequeueOutputBuffer(bufferInfo, 0)
             }
+            drainOutputs(c, t)
         } catch (e: Exception) {
             Log.w(TAG, "feed failed", e)
         }
+    }
+
+    /**
+     * Drains all currently available decoded PCM buffers from [c] into [initialTrack].
+     * Returns the active [AudioTrack] (which may be rebuilt on output format change) or
+     * null if the track died/failed and playback needs to recover on the next call.
+     */
+    private fun drainOutputs(c: MediaCodec, initialTrack: AudioTrack): AudioTrack? {
+        var t = initialTrack
+        var outIndex = c.dequeueOutputBuffer(bufferInfo, 0)
+        while (outIndex >= 0 || outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+            if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val fmt = c.outputFormat
+                val newRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else sampleRate
+                val newCh = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else channelCount
+                if (newRate > 0 && newCh > 0 && (newRate != sampleRate || newCh != channelCount)) {
+                    logger.log("AA audio output format changed: ${sampleRate}Hz/${channelCount}ch -> ${newRate}Hz/${newCh}ch")
+                    sampleRate = newRate
+                    channelCount = newCh
+                    runCatching { t.stop() }
+                    runCatching { t.release() }
+                    val rebuilt = createTrack(newRate, newCh)
+                    track = rebuilt
+                    trackStarted = false
+                    lastUnderrunCount = rebuilt?.let(::safeUnderrunCount) ?: 0
+                    prebuffer.reset()
+                    prebufferTargetBytes = computePrebufferTarget(newRate, newCh)
+                    t = rebuilt ?: return null
+                }
+                outIndex = c.dequeueOutputBuffer(bufferInfo, 0)
+                continue
+            }
+            val out = c.getOutputBuffer(outIndex)
+            if (out != null && bufferInfo.size > 0) {
+                out.position(bufferInfo.offset)
+                out.limit(bufferInfo.offset + bufferInfo.size)
+                val pcm = ByteArray(bufferInfo.size)
+                out.get(pcm)
+                if (trackStarted) {
+                    // If AudioTrack ran dry under heavy navigation/BT jitter, rebuild the
+                    // prebuffer cushion once (rate-limited) instead of staying stuck at
+                    // 0 ms buffer fullness and stuttering continuously.
+                    val underruns = safeUnderrunCount(t)
+                    if (underruns > lastUnderrunCount) {
+                        lastUnderrunCount = underruns
+                        val now = SystemClock.elapsedRealtime()
+                        if (lastRebufferAtMs == 0L || now - lastRebufferAtMs >= REBUFFER_COOLDOWN_MS) {
+                            lastRebufferAtMs = now
+                            logger.log("AA audio underrun (count=$underruns); re-buffering ${PREBUFFER_MS}ms cushion")
+                            runCatching { t.pause() }
+                            trackStarted = false
+                            prebuffer.reset()
+                        }
+                    }
+                }
+                if (!trackStarted) {
+                    prebuffer.write(pcm)
+                    val target = prebufferTargetBytes.coerceAtLeast(1)
+                    if (prebuffer.size() >= target) {
+                        val buffered = prebuffer.toByteArray()
+                        prebuffer.reset()
+                        // Non-blocking initial fill + play() before blocking remainder
+                        // guarantees AudioTrack.write() can never deadlock a stopped track.
+                        val written = t.write(buffered, 0, buffered.size, AudioTrack.WRITE_NON_BLOCKING)
+                        if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                            runCatching { c.releaseOutputBuffer(outIndex, false) }
+                            recoverDeadAudioTrack(t)
+                            return null
+                        }
+                        t.play()
+                        trackStarted = true
+                        lastUnderrunCount = safeUnderrunCount(t)
+                        if (written >= 0 && written < buffered.size) {
+                            val rem = t.write(buffered, written, buffered.size - written)
+                            if (rem == AudioTrack.ERROR_DEAD_OBJECT) {
+                                runCatching { c.releaseOutputBuffer(outIndex, false) }
+                                recoverDeadAudioTrack(t)
+                                return null
+                            }
+                            if (rem < 0) Log.w(TAG, "AudioTrack remainder write error: $rem")
+                        } else if (written < 0) {
+                            Log.w(TAG, "AudioTrack initial write error: $written")
+                        }
+                    }
+                } else {
+                    val written = t.write(pcm, 0, pcm.size)
+                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                        runCatching { c.releaseOutputBuffer(outIndex, false) }
+                        recoverDeadAudioTrack(t)
+                        return null
+                    }
+                    if (written < 0) {
+                        Log.w(TAG, "AudioTrack write error: $written")
+                    }
+                }
+            }
+            c.releaseOutputBuffer(outIndex, false)
+            outIndex = c.dequeueOutputBuffer(bufferInfo, 0)
+        }
+        return t
     }
 
     private fun stopInternal(clearCsd: Boolean) {
@@ -344,6 +406,9 @@ class AaAudioPlayer(
         track?.let { runCatching { it.stop() }; runCatching { it.release() } }
         track = null
         trackStarted = false
+        lastUnderrunCount = 0
+        lastRebufferAtMs = 0L
+        droppedInputFrames = 0L
         prebuffer.reset()
         if (clearCsd) lastCsd0 = null
     }

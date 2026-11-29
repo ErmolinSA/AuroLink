@@ -171,6 +171,8 @@ class AaTlsChannel(
             // logging for every other (low-volume) channel.
             if (frame.channelId != AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO &&
                 frame.channelId != AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO &&
+                frame.channelId != AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO &&
+                frame.channelId != AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO &&
                 frame.channelId != AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE
             ) {
                 logger.log(

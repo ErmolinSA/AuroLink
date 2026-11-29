@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist AuroLink chevron + open-road diamond emblem for Android 13+ themed icons -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,28 L76,50 L70.5,50 L54,33.5 L37.5,50 L32,50 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,42 L71,59 L54,76 L37,59 Z M54,49.5 L44.5,59 L54,68.5 L63.5,59 Z" />
+</vector>

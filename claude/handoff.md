@@ -1,5 +1,120 @@
 # Handoff
 
+## LATEST — review fixes and verified Android 17 emulator workaround
+
+Current Russian sources of truth are `PROJECT_STATUS_RU.md` and
+`REVIEW_HANDOFF_RU.md`; they contain the full implementation/fix list and the
+remaining hardware checklist. No git commit/push was made.
+
+The follow-up review fixes cover AA media ACK-after-processing, USB write
+rejection, codec-config/IDR invalidation, negotiated-resolution passthrough,
+encoder generations, static-video watchdog, stream release ordering, lost touch
+slots, single-flight projection, mic route ownership, AAC/PCM cleanup and recovery,
+bounded AA framing, actual Bluetooth pairing state, atomic diagnostic reports,
+recoverable update downloads, FIFO connection-state delivery, cold-start Rule B
+only for active streams, and callbacks outside `lifecycleLock`.
+
+Verification: `clean testDebugUnitTest lintDebug assembleDebug` succeeded with
+**199 tests / 42 suites, 0 failures/errors/skipped**. Current APKs are
+`AuroLink-1.1.0-debug.apk` and `CarAALink-1.1.0-debug.apk`, SHA-256
+`40317b1680cd0105460285f8ebc191f74f11a7b9f90d86cdddfc777480394362`; APK v2
+verification passed. A cold ADB launch on Android 37.1 took about 1.1s, Russian
+Main/Settings/Debug screens rendered correctly, Telegram text is no longer clipped,
+and no new AndroidRuntime error was seen.
+
+Android 37.1 AVD was stabilized **without modifying system/vendor images**:
+`hw.ramSize=4096M`, three-button navigation enabled, gestural overlay disabled,
+and Task snapshots disabled with `service call window 137 i32 0` (query 135 is
+false). RAM growth fixed the separate LMK kills. The proposed mapper JE/JNE patch
+was rejected because no CPU readback fallback exists. After restarting AVD, do not
+wipe data; reapply overlays/snapshot disable. Host screenshots should use
+`adb emu screenrecord screenshot`. Binder transaction IDs are image-specific.
+
+Still not field-verified: real S24 Ultra / One UI 9, Jetour USB-AOA/CarbitLink,
+Bluetooth A2DP/SCO/LE Audio, microphone and a 30+ minute drive. Steering/media/call
+keys other than BACK/HOME need an actual keycode capture. Do not substitute JVM or
+emulator success for that hardware validation.
+
+## LATEST (2026-11-27, part 3) — Russian UI and current verification
+
+The complete Russian handoff is `PROJECT_STATUS_RU.md` in the repository root. It
+records the architecture, implemented reliability work, APK location and hash,
+validation evidence, emulator status, and the remaining real-hardware checklist.
+
+The user-facing UI now follows Android's locale with Russian and English resources.
+This includes settings, onboarding, notifications, update dialogs, diagnostics,
+car-side statuses, weather, media/battery widgets, and the debug HUD. The Android
+Auto accessibility matcher accepts English and Russian server-menu labels.
+
+Fresh verification: `clean testDebugUnitTest lintDebug assembleDebug` succeeded
+with **91 tests, 0 failures**. The debug-signed APK is
+`CarAALink-1.1.0-debug.apk`; its SHA-256 is
+`2c8c0ac2c5956081e77955c0944a56ac363c03f27a88b50785cba5449d82bb41`.
+These checks do not establish One UI 9 stability or replace a live USB/Bluetooth
+test on the target S24 Ultra and CarbitLink head unit. Emulator diagnostics and
+an independent localization review remain in progress; update the Russian report
+when their results are known.
+
+## LATEST (2026-11-27, part 2) — AA-Bridge ports and Android 17 emulator blocker
+
+Ported the high-confidence reliability fixes from `alimorgaan/AA-Bridge`:
+healthy-stream reconnect-budget reset, released/queued-AA reopen guards,
+`tcpNoDelay` and corrected media windows, runtime mic permission and microphone
+FGS type, attach redelivery filtering, zero-kick interruption handling, and
+newer-only update checks with CI test execution. `testDebugUnitTest`,
+`lintDebug`, and a clean `assembleDebug` pass with **83 tests, 0 failures**.
+
+Android 17 / One UI 9 validation is blocked by the emulator itself, not by a
+CarAALink crash. Installed official `android-37.0` and `android-37.1` images
+and created S24-shaped AVDs (1440x3120). Both repeatedly crash SurfaceFlinger
+in `GoldfishMapper::readFromHost` with `Assertion failed:
+!rcEnc->featureInfo()->hasReadColorBufferDma`, restarting package/activity
+services. Tested Play and google_apis images, hardware/software/ANGLE/guest/
+headless render paths, GLDMA and HostComposition variants, region-sampling
+properties, and emulator 36.2.12 separately. The 37.0/37.1 images still repeat
+the same assertion. Do not interpret the resulting `Activity class does not
+exist`, broken package service, or offline ADB as app behavior.
+
+Next required validation is a real Samsung S24 Ultra on One UI 9 or another
+known-good Android 17 emulator. On the real phone, use the Android 17 checklist:
+background audio hardening, microphone/location FGS, secure-lock projection,
+USB-while-locked restrictions, Samsung sleeping-app controls, and actual A2DP/
+SCO routing. Physical CarbitLink USB still requires the car/head unit as well.
+
+## LATEST (2026-11-27) — local reliability and test-hardening pass
+
+Work is in a fresh local clone at `D:\CarAALink` on Windows; no upstream commit
+or push was made. This pass corrected the obsolete README assumption that AA
+was still preview-only: the AA-to-CarbitLink bridge already exists and was
+live-verified in earlier sessions.
+
+Implemented and covered by JVM/Robolectric tests:
+
+- Fixed the three baseline `CONFIG_CAPTURE` test failures: mandatory fixture
+  data is 24 bytes and the optional tail is 8 bytes (the tests wrote 20+6).
+- Added per-pointer AA touch-slop filtering, preserved independent multitouch
+  origins, and mapped Android `ACTION_CANCEL` to AA UP.
+- Made the AA watchdog focus-aware: NATIVE video pauses and reconnect backoff
+  no longer count as stalled video; resuming projection gets a fresh timing
+  window.
+- Removed the error-notification/USB-reconnect race. Retry decisions belong to
+  the session owner, `auto_reconnect_usb` is now honored, stale session
+  callbacks are ignored, and service teardown cancels pending retries.
+- Added a pure adaptive-bitrate controller and live `MediaCodec` bitrate
+  updates; pull-mode encoding targets the measured 75 fps car cadence.
+- Wired the car-home Exit button to the real phone-back action instead of the
+  old no-op `showHome()` callback, and made the infinite home ticker cancel on
+  view detach.
+- Guarded low-latency encoder configuration on API 30+, moved long-lived AA
+  objects to the application context, and cleaned compiler warnings without
+  changing protocol bytes.
+
+Verification on this machine: `testDebugUnitTest`, `lintDebug`, and
+`assembleDebug` pass. The new adaptive-bitrate/timing behavior, touch behavior,
+Bluetooth audible output, and USB recovery still require a fresh live pass on
+the actual phone and head unit. Do not treat JVM success as a substitute for
+that hardware validation.
+
 ## LATEST (2026-11-09, part 2)
 
 **Merged (PR #23):** USB reconnect was giving up permanently on the

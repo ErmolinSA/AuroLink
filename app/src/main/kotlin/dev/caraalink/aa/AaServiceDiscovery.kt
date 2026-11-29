@@ -75,9 +75,28 @@ object AaServiceDiscovery {
     const val CODEC_AUDIO_AAC_LC = 2
     const val CODEC_VIDEO_H264_BP = 3
 
-    /** `AudioStreamType` */
+    /** `AudioStreamType` (AudioStreamType.proto) */
+    const val AUDIO_STREAM_GUIDANCE = 1
     const val AUDIO_STREAM_SYSTEM = 2
     const val AUDIO_STREAM_MEDIA = 3
+
+    /** `BluetoothPairingMethod` (BluetoothPairingMethod.proto) */
+    const val PAIRING_METHOD_PIN = 4
+
+    /** Android KeyEvent keycodes advertised via `InputSourceService.keycodes_supported`. */
+    val SUPPORTED_KEYCODES: List<Int> = listOf(
+        3,   // KEYCODE_HOME
+        4,   // KEYCODE_BACK
+        5,   // KEYCODE_CALL
+        6,   // KEYCODE_ENDCALL
+        84,  // KEYCODE_SEARCH
+        85,  // KEYCODE_MEDIA_PLAY_PAUSE
+        87,  // KEYCODE_MEDIA_NEXT
+        88,  // KEYCODE_MEDIA_PREVIOUS
+        126, // KEYCODE_MEDIA_PLAY
+        127, // KEYCODE_MEDIA_PAUSE
+        231, // KEYCODE_VOICE_ASSIST
+    )
 
     /** `DriverPosition` */
     const val DRIVER_POSITION_LEFT = 0
@@ -90,6 +109,9 @@ object AaServiceDiscovery {
     /** Control-channel channel ids (`ChannelId.hpp`). */
     const val CHANNEL_MEDIA_SINK_VIDEO = 3
     const val CHANNEL_MEDIA_SINK_MEDIA_AUDIO = 4
+    const val CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO = 5
+    const val CHANNEL_MEDIA_SINK_SYSTEM_AUDIO = 6
+    const val CHANNEL_BLUETOOTH = 7
     const val CHANNEL_SENSOR = 1
     const val CHANNEL_MEDIA_SOURCE_MICROPHONE = 9
     const val CHANNEL_MEDIA_PLAYBACK_STATUS = 13
@@ -102,18 +124,16 @@ object AaServiceDiscovery {
 
     data class Config(
         val resolution: AaResolution = AaResolution.R1920X1080,
-        val frameRate: Int = FPS_30,
+        val frameRate: Int = FPS_60,
         /** Physical density; 160 is the AA convention for 1x layouts. */
         val density: Int = 160,
         /** Touch area reported to the phone, in the head unit's own pixels. */
         val touchWidth: Int = 1920,
         val touchHeight: Int = 720,
         /**
-         * Pixels of the rendered video that are cropped/masked per axis.
-         * AA uses these to fit a 16:9 render onto a differently-shaped panel.
-         * Semantics taken from openauto's usage only (it exposes them as user
-         * settings); exact AA behaviour is NOT confirmed here, so both default
-         * to 0 and the car letterboxes instead.
+         * Total pixels of the rendered video cropped/masked per axis, split
+         * evenly on the two sides. AA uses these to fit its fixed render
+         * resolutions onto a differently-shaped panel.
          */
         val widthMargin: Int = 0,
         val heightMargin: Int = 0,
@@ -121,6 +141,8 @@ object AaServiceDiscovery {
         val driverPosition: Int = DRIVER_POSITION_LEFT,
         /** Declare only the required system sink, so AA plays media and guidance on the phone itself. */
         val phoneMediaAudio: Boolean = false,
+        /** Optional car Bluetooth MAC from PXC; when non-null, BluetoothService (ch 7) is advertised. */
+        val carBluetoothAddress: String? = null,
     )
 
     /**
@@ -186,9 +208,13 @@ object AaServiceDiscovery {
         val carHeight = if (preview) 0 else dev.caraalink.link.CarScreenInfo.height
         val carAspect = if (carWidth > 0 && carHeight > 0) carWidth.toFloat() / carHeight else 0f
         val ultrawidePanel = !portrait && carAspect >= ULTRAWIDE_PANEL_ASPECT
+        val exactPanelMatch = if (!preview && !AppSettings.videoDownscale720p(context) && carWidth > 0 && carHeight > 0) {
+            candidates.firstOrNull { it.width == carWidth && it.height == carHeight }
+        } else null
         val defaultRes = when {
             AppSettings.videoDownscale720p(context) || ultrawidePanel ->
                 if (portrait) AaResolution.R720X1280 else AaResolution.R1280X720
+            exactPanelMatch != null -> exactPanelMatch
             portrait -> AaResolution.R1080X1920
             else -> AaResolution.R1920X1080
         }
@@ -255,11 +281,13 @@ object AaServiceDiscovery {
         } else {
             AppSettings.videoDpi(context, contentWidth, contentHeight)
         }
+        val btAddress = if (preview) null else dev.caraalink.link.CarScreenInfo.bluetoothAddress
         return Config(
             resolution = resolution, frameRate = frameRate, density = density,
             touchWidth = contentWidth, touchHeight = contentHeight,
             widthMargin = widthMargin, heightMargin = heightMargin,
             phoneMediaAudio = AppSettings.aaAudioRoute(context) == AppSettings.AaAudioRoute.PHONE_DIRECT,
+            carBluetoothAddress = btAddress,
         )
     }
 
@@ -318,10 +346,8 @@ object AaServiceDiscovery {
     private const val MIN_AA_CONTENT_PX = 32
 
     /**
-     * Serialized `ServiceDiscoveryResponse`. Deliberately minimal: a video
-     * sink and an input source, which is what the CarAALink path needs. Audio
-     * and sensor channels are omitted rather than guessed at — add them from
-     * the protos when there is evidence they are needed.
+     * Serialized `ServiceDiscoveryResponse` with the video/audio sinks,
+     * microphone, input, sensors, and supporting services used by the session.
      */
     fun build(config: Config = Config()): ByteArray {
         val videoConfig = AaProtobuf.Writer()
@@ -348,33 +374,41 @@ object AaServiceDiscovery {
             .int(2, config.touchHeight)
             .build()
 
-        val inputSource = AaProtobuf.Writer()
+        val inputSourceWriter = AaProtobuf.Writer()
+        SUPPORTED_KEYCODES.forEach { code -> inputSourceWriter.int(1, code) } // keycodes_supported
+        val inputSource = inputSourceWriter
             .message(2, touchscreen)                 // touchscreen (repeated)
             .build()
 
         // AudioConfiguration: sampling_rate=1, number_of_bits=2,
-        // number_of_channels=3 (all required). AudioStreamType: MEDIA=3.
-        // openauto registers media/guidance/system/telephony audio sinks; the
-        // phone's endpoint start failed with only video+input, so start with
-        // the media sink (48 kHz / 16-bit / stereo, AAC-LC).
-        // phoneMediaAudio: headunit-revived's loopback mode declares only SYSTEM (PCM 16 kHz mono),
-        // and AA then plays media on the phone (headswap docs/aa-headunit.md section 3.2).
-        val audioConfig = AaProtobuf.Writer()
-            .int(1, if (config.phoneMediaAudio) 16_000 else 48_000)   // sampling_rate
-            .int(2, 16)                                                // number_of_bits
-            .int(3, if (config.phoneMediaAudio) 1 else 2)              // number_of_channels
-            .build()
+        // number_of_channels=3 (all required). AudioStreamType: GUIDANCE=1, SYSTEM=2, MEDIA=3.
+        fun buildAudioService(channelId: Int, codecType: Int, streamType: Int, sampleRate: Int, channels: Int): ByteArray {
+            val cfg = AaProtobuf.Writer()
+                .int(1, sampleRate)
+                .int(2, 16)
+                .int(3, channels)
+                .build()
+            val sink = AaProtobuf.Writer()
+                .int(1, codecType)
+                .int(2, streamType)
+                .message(3, cfg)
+                .build()
+            return AaProtobuf.Writer()
+                .int(1, channelId)
+                .message(3, sink) // media_sink_service
+                .build()
+        }
 
-        val audioSink = AaProtobuf.Writer()
-            .int(1, if (config.phoneMediaAudio) CODEC_AUDIO_PCM else CODEC_AUDIO_AAC_LC)        // available_type
-            .int(2, if (config.phoneMediaAudio) AUDIO_STREAM_SYSTEM else AUDIO_STREAM_MEDIA)  // audio_type
-            .message(3, audioConfig)       // audio_configs (repeated)
-            .build()
-
-        val audioService = AaProtobuf.Writer()
-            .int(1, CHANNEL_MEDIA_SINK_MEDIA_AUDIO)
-            .message(3, audioSink)         // media_sink_service
-            .build()
+        val audioServices = if (config.phoneMediaAudio) {
+            // phoneMediaAudio: declare only SYSTEM (PCM 16 kHz mono), so AA plays media/guidance on phone.
+            listOf(buildAudioService(CHANNEL_MEDIA_SINK_MEDIA_AUDIO, CODEC_AUDIO_PCM, AUDIO_STREAM_SYSTEM, 16_000, 1))
+        } else {
+            listOf(
+                buildAudioService(CHANNEL_MEDIA_SINK_MEDIA_AUDIO, CODEC_AUDIO_AAC_LC, AUDIO_STREAM_MEDIA, 48_000, 2),
+                buildAudioService(CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO, CODEC_AUDIO_PCM, AUDIO_STREAM_GUIDANCE, 16_000, 1),
+                buildAudioService(CHANNEL_MEDIA_SINK_SYSTEM_AUDIO, CODEC_AUDIO_PCM, AUDIO_STREAM_SYSTEM, 16_000, 1),
+            )
+        }
 
         val videoService = AaProtobuf.Writer()
             .int(1, CHANNEL_MEDIA_SINK_VIDEO)        // id (required)
@@ -477,10 +511,24 @@ object AaServiceDiscovery {
             .message(12, vendorExtension)
             .build()
 
+        val bluetoothService = config.carBluetoothAddress
+            ?.takeIf { dev.caraalink.link.CarScreenInfo.isValidBluetoothMac(it) }
+            ?.let { mac ->
+                val btBody = AaProtobuf.Writer()
+                    .string(1, mac)                 // car_address
+                    .int(2, PAIRING_METHOD_PIN)     // supported_pairing_methods
+                    .build()
+                AaProtobuf.Writer()
+                    .int(1, CHANNEL_BLUETOOTH)
+                    .message(6, btBody)             // bluetooth_service
+                    .build()
+            }
+
         val builder = AaProtobuf.Writer()
             .message(1, videoService)                // channels (repeated)
-            .message(1, audioService)
-            .message(1, inputService)
+        audioServices.forEach { builder.message(1, it) }
+        if (bluetoothService != null) builder.message(1, bluetoothService)
+        builder.message(1, inputService)
             .message(1, sensorService)
             .message(1, microphoneService)
         emptyServiceExtra.forEach { builder.message(1, it) }
@@ -498,5 +546,6 @@ object AaServiceDiscovery {
         "video=${config.resolution.width}x${config.resolution.height}" +
             "@${if (config.frameRate == FPS_60) 60 else 30}fps h264bp density=${config.density}, " +
             "touch=${config.touchWidth}x${config.touchHeight}, name='${config.displayName}', " +
-            "audio=${if (config.phoneMediaAudio) "phone" else "aa-media"}"
+            "audio=${if (config.phoneMediaAudio) "phone" else "aa-3ch"}" +
+            (config.carBluetoothAddress?.let { ", bt=$it" } ?: "")
 }

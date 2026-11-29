@@ -25,48 +25,76 @@ import java.util.concurrent.TimeUnit
  * call to drain output -- contributed upstream (see PR #21) after a
  * confirmed "video feels a beat behind" symptom.
  */
-class AaVideoDecoder(private val width: Int, private val height: Int) {
+class AaVideoDecoder(
+    private val width: Int,
+    private val height: Int,
+    private val onFatalError: ((MediaCodec.CodecException) -> Unit)? = null,
+) {
 
     private var codec: MediaCodec? = null
     private var thread: HandlerThread? = null
     private var freeInputs = LinkedBlockingQueue<Int>()
     private var feedCount = 0
+    @Volatile
+    private var stopped = true
 
     @Synchronized
     fun start(surface: Surface) {
         stop()
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-        val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
-        ) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        var c: MediaCodec? = null
+        var t: HandlerThread? = null
+        try {
+            c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+            ) {
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            val inputs = LinkedBlockingQueue<Int>()
+            t = HandlerThread("AaVideoDecoder").also { it.start() }
+            val activeCodec = c
+            activeCodec.setCallback(object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                    if (!stopped && this@AaVideoDecoder.codec === activeCodec) {
+                        inputs.offer(index)
+                    }
+                }
+
+                override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    if (stopped || this@AaVideoDecoder.codec !== activeCodec) return
+                    val rendered = runCatching { codec.releaseOutputBuffer(index, true) }.isSuccess
+                    if (rendered) {
+                        dev.caraalink.diagnostics.PerfStats.recordAaFrameRendered()
+                    }
+                }
+
+                override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                    dev.caraalink.diagnostics.PerfStats.recordAaDecodeException()
+                    Log.w(TAG, "decoder error", e)
+                    if (!stopped && this@AaVideoDecoder.codec === activeCodec) {
+                        onFatalError?.invoke(e)
+                    }
+                }
+
+                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
+            }, Handler(t.looper))
+            activeCodec.configure(format, surface, null, 0)
+            stopped = false
+            codec = activeCodec
+            thread = t
+            freeInputs = inputs
+            activeCodec.start()
+        } catch (e: Throwable) {
+            stopped = true
+            codec = null
+            thread = null
+            runCatching { c?.stop() }
+            runCatching { c?.release() }
+            t?.quitSafely()
+            throw e
         }
-        val inputs = LinkedBlockingQueue<Int>()
-        val t = HandlerThread("AaVideoDecoder").also { it.start() }
-        c.setCallback(object : MediaCodec.Callback() {
-            override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-                inputs.offer(index)
-            }
-
-            override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                runCatching { codec.releaseOutputBuffer(index, true) }
-                dev.caraalink.diagnostics.PerfStats.recordAaFrameRendered()
-            }
-
-            override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                dev.caraalink.diagnostics.PerfStats.recordAaDecodeException()
-                Log.w(TAG, "decoder error", e)
-            }
-
-            override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
-        }, Handler(t.looper))
-        c.configure(format, surface, null, 0)
-        c.start()
-        codec = c
-        thread = t
-        freeInputs = inputs
     }
 
     /**
@@ -79,34 +107,43 @@ class AaVideoDecoder(private val width: Int, private val height: Int) {
      */
     @Synchronized
     fun feed(timestampUs: Long, nal: ByteArray) {
+        if (stopped) return
         val c = codec ?: return
         dev.caraalink.diagnostics.PerfStats.recordAaFrame(nal.size)
         dev.caraalink.diagnostics.PerfStats.recordAaAccessUnit()
+        var index: Int? = null
+        var queued = false
         try {
-            val index = freeInputs.poll(10, TimeUnit.MILLISECONDS)
+            index = freeInputs.poll(10, TimeUnit.MILLISECONDS)
             if (index == null) {
-                // Previously silent: the access unit was simply never
-                // submitted to MediaCodec, no different from a dropped
-                // frame, but with nothing anywhere to show it happened.
                 dev.caraalink.diagnostics.PerfStats.recordAaInputBufferUnavailable()
                 return
             }
             val buffer = c.getInputBuffer(index)
             if (buffer == null) {
-                // Valid index but no buffer -- rarer than a plain
-                // unavailable-buffer miss; still a dropped access unit,
-                // not a successful submission.
                 Log.w(TAG, "getInputBuffer($index) returned null -- access unit not submitted")
                 dev.caraalink.diagnostics.PerfStats.recordAaDecodeException()
                 return
             }
             buffer.clear()
+            if (nal.size > buffer.remaining()) {
+                Log.w(TAG, "NAL size ${nal.size} exceeds decoder input buffer ${buffer.remaining()} -- dropping AU")
+                dev.caraalink.diagnostics.PerfStats.recordAaDecodeException()
+                // Return unused buffer index so we never exhaust the codec's input pool.
+                freeInputs.offer(index)
+                queued = true
+                return
+            }
             buffer.put(nal)
             c.queueInputBuffer(index, 0, nal.size, timestampUs, 0)
+            queued = true
             dev.caraalink.diagnostics.PerfStats.recordAaSubmitted()
         } catch (e: Exception) {
             dev.caraalink.diagnostics.PerfStats.recordAaDecodeException()
             Log.w(TAG, "feed failed", e)
+            if (index != null && !queued && e !is MediaCodec.CodecException && e !is IllegalStateException) {
+                freeInputs.offer(index)
+            }
         }
         // Low-rate summary (every ~150 frames, ~5s at 30fps) so the counts
         // are visible even with the debug HUD off, without logging every
@@ -119,6 +156,8 @@ class AaVideoDecoder(private val width: Int, private val height: Int) {
 
     @Synchronized
     fun stop() {
+        stopped = true
+        freeInputs.clear()
         codec?.let {
             runCatching { it.stop() }
             runCatching { it.release() }

@@ -7,28 +7,33 @@ package dev.caraalink.widgets
  * Lifecycle-aware -- the car home screen just polls it on a timer.
  */
 object NowPlayingInfo {
-    @Volatile var title: String? = null
-        private set
-    @Volatile var artist: String? = null
-        private set
-    @Volatile var isPlaying: Boolean = false
-        private set
+    data class Snapshot(val title: String?, val artist: String?, val isPlaying: Boolean) {
+        fun summary(): String? {
+            val t = title?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val a = artist?.trim()?.takeIf { it.isNotEmpty() }
+            return if (a != null) "$t — $a" else t
+        }
+    }
+
+    @Volatile
+    private var state: Snapshot? = null
+
+    val title: String? get() = state?.title
+    val artist: String? get() = state?.artist
+    val isPlaying: Boolean get() = state?.isPlaying == true
+
+    fun snapshot(): Snapshot? = state
 
     fun update(title: String?, artist: String?, isPlaying: Boolean) {
-        this.title = title
-        this.artist = artist
-        this.isPlaying = isPlaying
+        val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanArtist = artist?.trim()?.takeIf { it.isNotEmpty() }
+        state = if (cleanTitle == null) null else Snapshot(cleanTitle, cleanArtist, isPlaying)
     }
 
     fun clear() {
-        title = null
-        artist = null
-        isPlaying = false
+        state = null
     }
 
     /** Null when nothing's playing/paused with known metadata. */
-    fun summary(): String? {
-        val t = title ?: return null
-        return if (artist != null) "$t — $artist" else t
-    }
+    fun summary(): String? = state?.summary()
 }

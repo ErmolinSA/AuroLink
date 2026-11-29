@@ -1,178 +1,184 @@
 <?xml version="1.0" encoding="utf-8"?>
 <androidx.preference.PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <PreferenceCategory android:title="Video">
+    <PreferenceCategory android:title="@string/pref_video_category">
         <ListPreference
             android:key="car_orientation"
-            android:title="Car screen shape"
-            android:summary="Detected from your head unit automatically; override only if it's wrong"
+            android:title="@string/pref_car_orientation_title"
+            android:summary="@string/pref_car_orientation_summary"
             android:entries="@array/car_orientation_entries"
             android:entryValues="@array/car_orientation_values"
             android:defaultValue="auto" />
         <ListPreference
             android:key="video_resolution_mode"
-            android:title="Resolution"
-            android:summary="Auto fits the reported panel (720p on the 1920×720 screen); Custom forces your chosen size"
+            android:title="@string/pref_resolution_title"
+            android:summary="@string/pref_resolution_summary"
             android:entries="@array/resolution_mode_entries"
             android:entryValues="@array/resolution_mode_values"
             android:defaultValue="auto" />
         <EditTextPreference
             android:key="video_resolution_custom_width"
-            android:title="Custom width (px)"
+            android:title="@string/pref_custom_width_title"
             android:inputType="number" />
         <EditTextPreference
             android:key="video_resolution_custom_height"
-            android:title="Custom height (px)"
+            android:title="@string/pref_custom_height_title"
             android:inputType="number" />
         <ListPreference
             android:key="video_frame_rate"
-            android:title="Target frame rate"
+            android:title="@string/pref_frame_rate_title"
             android:entries="@array/frame_rate_entries"
             android:entryValues="@array/frame_rate_values"
-            android:defaultValue="30" />
+            android:defaultValue="60" />
         <EditTextPreference
             android:key="video_bitrate_kbps"
-            android:title="Video bitrate (kbps)"
+            android:title="@string/pref_bitrate_title"
             android:inputType="number"
             android:defaultValue="6000" />
         <SwitchPreferenceCompat
             android:key="video_dpi_auto"
-            android:title="Auto-detect DPI"
-            android:summary="Use this phone's own screen density for the AA session"
+            android:title="@string/pref_dpi_auto_title"
+            android:summary="@string/pref_dpi_auto_summary"
             android:defaultValue="true" />
         <EditTextPreference
             android:key="video_dpi_manual"
-            android:title="Manual DPI"
-            android:summary="Only used when auto-detect is off"
+            android:title="@string/pref_dpi_manual_title"
+            android:summary="@string/pref_dpi_manual_summary"
             android:inputType="number"
             android:defaultValue="160" />
     </PreferenceCategory>
 
-    <PreferenceCategory android:title="Audio">
-        <ListPreference
-            android:key="audio_sample_rate"
-            android:title="Sample rate"
-            android:entries="@array/sample_rate_entries"
-            android:entryValues="@array/sample_rate_values"
-            android:defaultValue="48000" />
-        <SwitchPreferenceCompat
-            android:key="audio_stereo"
-            android:title="Stereo"
-            android:defaultValue="true" />
-    </PreferenceCategory>
-
-    <PreferenceCategory android:title="Android Auto">
+    <PreferenceCategory android:title="@string/tile_android_auto">
         <Preference
             android:key="car_profiles"
-            android:title="Car profiles"
-            android:summary="Save/load video and AA settings per car (screen shape, resolution, fill mode, etc.)" />
+            android:title="@string/pref_car_profiles_title"
+            android:summary="@string/pref_car_profiles_summary" />
         <SwitchPreferenceCompat
             android:key="aa_auto_launch"
-            android:title="Jump straight to Android Auto"
-            android:summary="Skip the CarAALink home screen and start the AA session as soon as the head unit server is up"
-            android:defaultValue="false" />
+            android:title="@string/pref_aa_auto_launch_title"
+            android:summary="@string/pref_aa_auto_launch_summary"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="aa_transparent_mode"
+            android:title="@string/pref_aa_transparent_mode_title"
+            android:summary="@string/pref_aa_transparent_mode_summary"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="aa_direct_h264"
+            android:title="@string/pref_aa_direct_h264_title"
+            android:summary="@string/pref_aa_direct_h264_summary"
+            android:defaultValue="true" />
         <SwitchPreferenceCompat
             android:key="video_downscale_720p"
-            android:title="Force 720p"
-            android:summary="Use 720p even when Auto would choose 1080p. Auto already selects 720p for the 1920×720 screen; Custom resolution takes precedence."
+            android:title="@string/pref_force_720p_title"
+            android:summary="@string/pref_force_720p_summary"
             android:defaultValue="false" />
         <ListPreference
             android:key="aa_fill_mode"
-            android:title="Car screen fill"
-            android:summary="AA has no resolution matching this car's screen shape, so one of these is unavoidable"
+            android:title="@string/pref_fill_mode_title"
+            android:summary="@string/pref_fill_mode_summary"
             android:entries="@array/aa_fill_mode_entries"
             android:entryValues="@array/aa_fill_mode_values"
             android:defaultValue="fit" />
         <ListPreference
             android:key="aa_audio_route"
-            android:title="Mic / speaker for Android Auto"
-            android:summary="Which device handles AA voice/media audio in and out"
+            android:title="@string/pref_audio_route_title"
+            android:summary="@string/pref_audio_route_summary"
             android:entries="@array/aa_audio_route_entries"
             android:entryValues="@array/aa_audio_route_values"
             android:defaultValue="bt_preferred" />
         <SwitchPreferenceCompat
             android:key="aa_auto_crop"
-            android:title="Auto-crop to car screen shape"
-            android:summary="Computes the AA video crop automatically from this car's real screen size, instead of a plain letterbox. Turn off if the picture looks worse than Fit/Fill alone."
+            android:title="@string/pref_auto_crop_title"
+            android:summary="@string/pref_auto_crop_summary"
             android:defaultValue="true" />
     </PreferenceCategory>
 
-    <PreferenceCategory android:title="Appearance">
+    <PreferenceCategory android:title="@string/pref_appearance_category">
+        <ListPreference
+            android:key="car_body_color"
+            android:title="@string/pref_car_body_color_title"
+            android:summary="@string/pref_car_body_color_summary"
+            android:entries="@array/car_body_color_entries"
+            android:entryValues="@array/car_body_color_values"
+            android:defaultValue="graphite" />
         <Preference
             android:key="car_background"
-            android:title="Car home background"
-            android:summary="Pick a photo for the car home screen" />
+            android:title="@string/pref_background_title"
+            android:summary="@string/pref_background_summary" />
         <Preference
             android:key="car_background_reset"
-            android:title="Reset car background" />
+            android:title="@string/pref_background_reset_title" />
         <Preference
             android:key="notification_access"
-            android:title="Now playing on car home"
-            android:summary="Grant notification access so the car home screen can show what's playing" />
+            android:title="@string/pref_now_playing_title"
+            android:summary="@string/pref_now_playing_summary" />
     </PreferenceCategory>
 
-    <PreferenceCategory android:title="Connection">
+    <PreferenceCategory android:title="@string/pref_connection_category">
         <SwitchPreferenceCompat
             android:key="auto_start_head_unit_server"
-            android:title="Auto-start head unit server"
-            android:summary="When tapping the Android Auto tile and it isn't running yet, automatically open AA's Settings and flip its developer toggle via the accessibility service. Turn off to just get a notification and start it yourself instead."
+            android:title="@string/pref_auto_start_server_title"
+            android:summary="@string/pref_auto_start_server_summary"
             android:defaultValue="true" />
         <SwitchPreferenceCompat
             android:key="auto_reconnect_usb"
-            android:title="Auto-reconnect"
-            android:summary="Reconnect automatically if the USB link drops"
+            android:title="@string/pref_auto_reconnect_title"
+            android:summary="@string/pref_auto_reconnect_summary"
             android:defaultValue="true" />
-        <ListPreference
-            android:key="usb_role_override"
-            android:title="USB role override (debug)"
-            android:summary="Confirmed: phone is the USB accessory, head unit is the host (see claude/roadmap.md). Only override for testing."
-            android:entries="@array/usb_role_entries"
-            android:entryValues="@array/usb_role_values"
-            android:defaultValue="auto" />
     </PreferenceCategory>
 
-    <PreferenceCategory android:title="Updates">
+    <PreferenceCategory android:title="@string/pref_updates_category">
         <ListPreference
             android:key="update_channel"
-            android:title="Update channel"
-            android:summary="Stable checks GitHub's tagged Releases; Dev checks the rolling 'dev' pre-release CI rebuilds on every push to main -- opens the release page either way, nothing installs itself"
+            android:title="@string/pref_update_channel_title"
+            android:summary="@string/pref_update_channel_summary"
             android:entries="@array/update_channel_entries"
             android:entryValues="@array/update_channel_values"
             android:defaultValue="stable" />
         <SwitchPreferenceCompat
             android:key="update_auto_check"
-            android:title="Check automatically"
-            android:summary="Check once per app launch; only notifies when something newer actually exists"
+            android:title="@string/pref_update_auto_check_title"
+            android:summary="@string/pref_update_auto_check_summary"
             android:defaultValue="true" />
         <Preference
             android:key="check_for_updates_now"
-            android:title="Check for updates now" />
+            android:title="@string/pref_check_updates_now_title" />
     </PreferenceCategory>
 
-    <PreferenceCategory android:title="Debug">
+    <PreferenceCategory android:title="@string/pref_debug_category">
+        <SwitchPreferenceCompat
+            android:key="debug_mode"
+            android:title="@string/pref_debug_mode_title"
+            android:summary="@string/pref_debug_mode_summary"
+            android:defaultValue="true" />
         <SwitchPreferenceCompat
             android:key="debug_verbose_logging"
-            android:title="Protocol sniffer"
-            android:summary="Log every CarbitLink/Android Auto control message with a hex preview, including video/audio frames (noisy -- exported from Developer tools)"
+            android:title="@string/pref_protocol_sniffer_title"
+            android:summary="@string/pref_protocol_sniffer_summary"
             android:defaultValue="false" />
         <SwitchPreferenceCompat
             android:key="debug_overlay"
-            android:title="On-screen debug overlay"
-            android:summary="Show fps/bitrate/drops over the mirror, AA session, and this app's own screen"
+            android:title="@string/pref_debug_overlay_title"
+            android:summary="@string/pref_debug_overlay_summary"
             android:defaultValue="false" />
         <SwitchPreferenceCompat
             android:key="auto_save_crash_log"
-            android:title="Auto-save crash log to Downloads"
-            android:summary="On a crash, save the current log straight to Downloads automatically -- no need to dig through Developer tools afterward"
+            android:title="@string/pref_auto_save_crash_title"
+            android:summary="@string/pref_auto_save_crash_summary"
             android:defaultValue="true" />
         <Preference
             android:key="accessibility_service_shortcut"
-            android:title="Accessibility service"
-            android:summary="Required for one-click head-unit-server start — tap to open system settings" />
+            android:title="@string/pref_accessibility_title"
+            android:summary="@string/pref_accessibility_summary" />
+        <Preference
+            android:key="connection_diagnostics"
+            android:title="@string/pref_connection_diagnostics_title"
+            android:summary="@string/pref_connection_diagnostics_summary" />
         <Preference
             android:key="developer_tools"
-            android:title="Developer tools"
-            android:summary="Log export, Car Preview" />
+            android:title="@string/pref_developer_tools_title"
+            android:summary="@string/pref_developer_tools_summary" />
     </PreferenceCategory>
 
 </androidx.preference.PreferenceScreen>

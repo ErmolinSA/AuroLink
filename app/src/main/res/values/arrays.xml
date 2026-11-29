@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="resolution_mode_entries">
-        <item>Match head unit (auto)</item>
-        <item>Custom</item>
+        <item>@string/array_resolution_auto</item>
+        <item>@string/array_resolution_custom</item>
     </string-array>
     <string-array name="resolution_mode_values">
         <item>auto</item>
@@ -10,9 +10,9 @@
     </string-array>
 
     <string-array name="car_orientation_entries">
-        <item>Auto-detect from car</item>
-        <item>Landscape (wide screen)</item>
-        <item>Portrait (tall screen)</item>
+        <item>@string/array_orientation_auto</item>
+        <item>@string/array_orientation_landscape</item>
+        <item>@string/array_orientation_portrait</item>
     </string-array>
     <string-array name="car_orientation_values">
         <item>auto</item>
@@ -21,28 +21,17 @@
     </string-array>
 
     <string-array name="frame_rate_entries">
-        <item>24 fps</item>
-        <item>30 fps</item>
-        <item>60 fps</item>
+        <item>@string/array_frame_rate_30</item>
+        <item>@string/array_frame_rate_60</item>
     </string-array>
     <string-array name="frame_rate_values">
-        <item>24</item>
         <item>30</item>
         <item>60</item>
     </string-array>
 
-    <string-array name="sample_rate_entries">
-        <item>44.1 kHz</item>
-        <item>48 kHz</item>
-    </string-array>
-    <string-array name="sample_rate_values">
-        <item>44100</item>
-        <item>48000</item>
-    </string-array>
-
     <string-array name="aa_fill_mode_entries">
-        <item>Fit (show everything, black bars)</item>
-        <item>Fill (edge to edge, crops a little)</item>
+        <item>@string/array_fill_fit</item>
+        <item>@string/array_fill_fill</item>
     </string-array>
     <string-array name="aa_fill_mode_values">
         <item>fit</item>
@@ -50,9 +39,9 @@
     </string-array>
 
     <string-array name="aa_audio_route_entries">
-        <item>Bluetooth if connected, else phone</item>
-        <item>Always phone mic/speaker</item>
-        <item>Phone plays music and prompts itself (over its Bluetooth to the car)</item>
+        <item>@string/array_audio_bt_preferred</item>
+        <item>@string/array_audio_device_only</item>
+        <item>@string/array_audio_phone_direct</item>
     </string-array>
     <string-array name="aa_audio_route_values">
         <item>bt_preferred</item>
@@ -61,27 +50,30 @@
     </string-array>
 
     <string-array name="update_channel_entries">
-        <item>Stable (GitHub Releases)</item>
-        <item>Dev (latest commit on a branch)</item>
+        <item>@string/array_update_stable</item>
+        <item>@string/array_update_dev</item>
     </string-array>
     <string-array name="update_channel_values">
         <item>stable</item>
         <item>dev</item>
     </string-array>
 
-    <!--
-      USB role is CONFIRMED (see claude/roadmap.md): phone is the accessory,
-      head unit is the host. This override exists for debugging only — do
-      not flip it on real hardware unless you know why.
-    -->
-    <string-array name="usb_role_entries">
-        <item>Auto (confirmed: accessory)</item>
-        <item>Force accessory</item>
-        <item>Force host</item>
+    <string-array name="car_body_color_entries">
+        <item>@string/car_color_graphite</item>
+        <item>@string/car_color_black</item>
+        <item>@string/car_color_white</item>
+        <item>@string/car_color_silver</item>
+        <item>@string/car_color_green</item>
+        <item>@string/car_color_blue</item>
+        <item>@string/car_color_red</item>
     </string-array>
-    <string-array name="usb_role_values">
-        <item>auto</item>
-        <item>accessory</item>
-        <item>host</item>
+    <string-array name="car_body_color_values">
+        <item>graphite</item>
+        <item>black</item>
+        <item>white</item>
+        <item>silver</item>
+        <item>green</item>
+        <item>blue</item>
+        <item>red</item>
     </string-array>
 </resources>

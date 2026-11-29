@@ -11,9 +11,10 @@ class FakeStream(override val localId: Int = 1) : MirrorStream {
         private set
     private var backlog = 0
 
-    override fun write(data: ByteArray) {
+    override fun write(data: ByteArray): Boolean {
         written.add(data)
         backlog += data.size
+        return true
     }
 
     override fun backlogBytes(): Int = backlog

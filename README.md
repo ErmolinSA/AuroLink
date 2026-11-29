@@ -2,85 +2,103 @@
   <img src="docs/readme/banner.svg" alt="CarAALink" width="100%" />
 </p>
 
-A native Android replacement for a CarbitLink wireless-CarPlay/Android-Auto
-USB dongle. The phone plugs straight into the car's factory head unit — which
-only ever speaks CarbitLink's own protocol, not CarPlay or AA natively — and
-the app does the rest.
+CarAALink is a native Android replacement for a CarbitLink USB CarPlay/Android
+Auto dongle. An Android phone connects directly to a factory head unit that
+speaks CarbitLink; no external adapter is required.
 
-Two independent pieces live in this one app:
+## What is implemented
 
-- **Phone-screen mirroring to the car** — the phone mirrors its own screen
-  (via `MediaProjection`) onto the car's display through the CarbitLink wire
-  protocol, with touch replayed back onto the phone. **Working, tested live
-  on hardware.**
-- **An Android Auto receiver** — the phone puts itself into Android Auto's
-  own head-unit-server developer mode and this app *becomes* the head unit:
-  real TLS handshake, service discovery, channel negotiation, and a live
-  H.264 video decode of the actual AA session (Maps, Spotify, the lot).
-  **Working, verified live** — version exchange, TLS, discovery, channel
-  open, media setup, and continuous video streaming are all confirmed against
-  a real phone (`gearhead 18.0.664244`, Samsung Galaxy S25 Ultra). An
-  on-phone preview (Developer Tools → "Preview AA session") renders and lets
-  you interact with the live AA session without the car, for testing.
+- **CarbitLink transport and phone mirroring** — ADB-over-AOA transport, PXC
+  control, H.264 video, touch replay, car home screen, GPS/network responses,
+  and bounded USB reconnects.
+- **Real Android Auto on the car screen** — the phone runs Android Auto's
+  head-unit-server developer mode while CarAALink acts as the receiver. The
+  implementation includes version exchange, TLS, service discovery, channel
+  negotiation, H.264 decode, and rendering into the same CarbitLink encoder
+  used by phone mirroring.
+- **AA input** — single- and multi-touch forwarding, coordinate remapping for
+  cropped video, touch-slop filtering for car-screen jitter, and cancellation
+  handling.
+- **AA audio and microphone** — AAC media decode with playback prebuffering,
+  microphone capture, and explicit output routing to a paired Bluetooth A2DP
+  device or the phone speaker. Raw audio over the CarbitLink USB protocol is
+  not implemented; car-speaker playback uses the car's Bluetooth connection.
+- **Reliability** — focus-aware AA watchdog, adaptive CarbitLink bitrate,
+  frame-drop/reference-chain handling, stale-session callback protection, and
+  lifecycle cleanup for animations and Android contexts.
+- **Hybrid video** — optional direct H.264 passthrough on exact resolution
+  matches, with automatic fallback to the encoder, stream guards, and bounded
+  USB/media flow control.
+- **Three AA audio streams** — AAC media plus PCM guidance and system sounds,
+  local ducking, phone-call handling, microphone routing, and recovery from a
+  dead AudioTrack.
+- **Local diagnostics** — Russian debug console, markers, telemetry, and
+  user-initiated report export through Telegram, MAX, or Android sharing.
 
-This is personal interoperability / reverse-engineering work on hardware the
-owner already owns — the same category as hobbyist re-implementations of
-cheap USB CarPlay/AA dongles. The head unit itself never speaks CarPlay or AA;
-only CarbitLink's own protocol.
+Protocol details are based on live captures, decompiled evidence, and cited
+open-source implementations. Unconfirmed wire details must remain marked as
+unknown rather than being guessed; see `claude/claude.md` and
+`docs/CarbitLink-Protocol.md`.
 
-## Status
+## Requirements
 
-- **CarbitLink mirroring**: working end to end on real hardware — handshake,
-  video, touch, car home screen, GPS/network passthrough.
-- **Android Auto receiver**: working through live H.264 video. Not yet wired:
-  piping those decoded frames into the CarbitLink video path (currently a
-  separate on-phone preview), and the input/touch channel back to the car.
+- Android 10 or newer.
+- Android Auto installed, with developer mode and **Head unit server** enabled.
+  In Android Auto's developer settings this is normally exposed as **Start head
+  unit server**. CarAALink can automate that start through its accessibility
+  service after developer mode has been enabled manually.
+- A USB connection to a compatible CarbitLink/EasyConnection factory head unit.
+- Bluetooth pairing with the car for audio through the car speakers.
+- Runtime permissions requested by the app, including microphone, location,
+  notifications, nearby Bluetooth devices on Android 12+, and screen capture
+  when phone mirroring is used.
 
-See [`claude/handoff.md`](claude/handoff.md) for the current state in detail,
-[`claude/aa-receiver-notes.md`](claude/aa-receiver-notes.md) for the AA
-protocol findings (all cited to source or a live capture — see the ground
-rules below), and [`claude/roadmap.md`](claude/roadmap.md) for the CarbitLink
-wire protocol findings.
+The local personal build is displayed as **AuroLink** and forces a Russian interface,
+including when the phone's system language is not Russian. English resources remain
+available as a localization fallback in the source tree. The Android Auto
+accessibility automation recognizes both English and Russian head-unit-server labels.
 
-## Screenshots
+## Build
 
-_Coming soon — real screenshots of the car home screen, mirroring, and the
-Android Auto session to drop in here._
-
-## Ground rules
-
-No protocol detail — CarbitLink's wire format or Android Auto's — is ever
-guessed. Every claim traces to a decompiled source reference, a cited
-open-source implementation (`opencardev/aasdk`, `opencardev/openauto`), or a
-live capture. Anything unconfirmed is marked `UNKNOWN`, not filled in with a
-plausible guess. Full rules in [`claude/claude.md`](claude/claude.md).
-
-## Project layout
-
-- `app/` — the Android application: USB handling, the AA receiver
-  (`app/src/main/kotlin/dev/caraalink/aa/`), the CarbitLink capture/video
-  pipeline, settings, diagnostics
-- `protocol/` — isolated module for the reverse-engineered CarbitLink wire
-  protocol
-- `claude/` — working notes: ground rules, roadmap, handoff, AA findings
-- `.github/workflows/` — CI: builds `assembleDebug` on every push/PR, and
-  publishes a rolling **dev pre-release** APK on every push to `main` (see
-  below)
-
-## Building
+Use JDK 17 and Android SDK 34:
 
 ```bash
 ./gradlew assembleDebug
-./gradlew testDebugUnitTest
 ```
 
-## Getting a build
+The installable, debug-signed APK is written to:
 
-Tagged releases are published manually by the owner. For a build that
-always matches the tip of `main` — unsigned, untested, may be broken —
-grab the **[`dev` pre-release](../../releases/tag/dev)**, rebuilt
-automatically on every push to `main`.
+```text
+app/build/outputs/apk/debug/app-debug.apk
+```
+
+Install it over an existing CarAALink debug build with:
+
+```bash
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Verify
+
+```bash
+./gradlew testDebugUnitTest lintDebug assembleDebug
+```
+
+The test suite covers pure-Kotlin protocol/state logic and Android UI/lifecycle
+behavior through Robolectric. These checks do not replace an end-to-end test
+with the target phone and head unit. CarbitLink implementations differ between
+vehicles, so a new phone/head-unit combination still needs a live USB, video,
+touch, audio, and reconnect validation before being called production-ready.
+
+## Project layout
+
+- `app/` — Android application, AA receiver, CarbitLink session, video/audio,
+  settings, diagnostics, and tests.
+- `protocol/` — isolated reverse-engineered CarbitLink protocol definitions.
+- `docs/` — protocol notes and implementation plans.
+- `claude/` — chronological hardware findings and working notes.
+- `.github/workflows/` — debug build, tests, and development APK publishing.
 
 ## License
 
-GPL-3.0 -- see [LICENSE](LICENSE).
+GPL-3.0 — see [LICENSE](LICENSE).

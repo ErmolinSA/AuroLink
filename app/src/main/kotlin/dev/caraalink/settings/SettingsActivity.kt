@@ -11,9 +11,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
+import dev.caraalink.R
 import dev.caraalink.video.CarHomePresentation
 
 class SettingsActivity : AppCompatActivity() {
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(dev.caraalink.RussianLocale.wrap(newBase))
+        dev.caraalink.RussianLocale.applyToActivity(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
@@ -33,14 +39,21 @@ class SettingsActivity : AppCompatActivity() {
         private val videoSettingKeys = setOf(
             "car_orientation", "video_resolution_mode", "video_resolution_custom_width",
             "video_resolution_custom_height", "video_frame_rate", "video_dpi_auto", "video_dpi_manual",
-            "aa_auto_crop", "video_downscale_720p",
+            "aa_auto_crop", "video_downscale_720p", "aa_direct_h264", "aa_transparent_mode",
+            "debug_overlay", "aa_fill_mode", "aa_audio_route",
         )
+        private var suppressReconnectListener = false
+
         private val prefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (suppressReconnectListener) return@OnSharedPreferenceChangeListener
+            if (key == "aa_direct_h264" && AppSettings.aaDirectH264(requireContext())) {
+                dev.caraalink.aa.PassthroughCircuitBreaker.reset(requireContext())
+            }
             if (key in videoSettingKeys) {
                 updateDpiSummary()
                 val reconnect = dev.caraalink.aa.AaReconnectBus.onVideoSettingsChanged
                 if (reconnect != null) {
-                    Toast.makeText(requireContext(), "Reconnecting Android Auto with the new setting…", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(requireContext(), R.string.settings_reconnecting, Toast.LENGTH_SHORT).show()
                     reconnect()
                 }
             }
@@ -72,19 +85,37 @@ class SettingsActivity : AppCompatActivity() {
                     CarHomePresentation.backgroundFile(ctx).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
                 }.isSuccess
                 activity?.runOnUiThread {
-                    Toast.makeText(ctx, if (ok) "Car background set (shows on next connect)" else "Couldn't read that image", Toast.LENGTH_SHORT).show()
-                    updateBackgroundSummary()
+                    Toast.makeText(
+                        ctx,
+                        if (ok) R.string.settings_background_set else R.string.settings_background_error,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    if (isAdded) updateBackgroundSummary()
                 }
             }.start()
         }
 
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
             setPreferencesFromResource(dev.caraalink.R.xml.root_preferences, rootKey)
+            bindPreferences()
+        }
+
+        private fun bindPreferences() {
             updateDpiSummary()
 
+            listOf(
+                "video_resolution_custom_width",
+                "video_resolution_custom_height",
+                "video_bitrate_kbps",
+                "video_dpi_manual",
+            ).forEach { key ->
+                findPreference<androidx.preference.EditTextPreference>(key)?.setOnBindEditTextListener { editText ->
+                    editText.inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                }
+            }
+
             findPreference<Preference>("accessibility_service_shortcut")?.setOnPreferenceClickListener {
-                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                startActivity(intent)
+                dev.caraalink.accessibility.HeadUnitServerLauncher.openAccessibilitySettings(requireContext())
                 true
             }
 
@@ -95,6 +126,10 @@ class SettingsActivity : AppCompatActivity() {
             findPreference<Preference>("car_background_reset")?.setOnPreferenceClickListener {
                 CarHomePresentation.backgroundFile(requireContext()).delete()
                 updateBackgroundSummary()
+                true
+            }
+            findPreference<Preference>("connection_diagnostics")?.setOnPreferenceClickListener {
+                startActivity(Intent(requireContext(), dev.caraalink.diagnostics.ConnectionDiagnosticsActivity::class.java))
                 true
             }
             findPreference<Preference>("developer_tools")?.setOnPreferenceClickListener {
@@ -119,9 +154,9 @@ class SettingsActivity : AppCompatActivity() {
         private fun showCarProfilesDialog() {
             val context = requireContext()
             val profiles = CarProfiles.listProfiles(context)
-            val items = (profiles + "+ Save current settings as...").toTypedArray()
+            val items = (profiles + getString(R.string.settings_add_profile)).toTypedArray()
             android.app.AlertDialog.Builder(context)
-                .setTitle("Car profiles")
+                .setTitle(R.string.pref_car_profiles_title)
                 .setItems(items) { _, index ->
                     if (index == profiles.size) {
                         promptSaveProfile()
@@ -129,24 +164,24 @@ class SettingsActivity : AppCompatActivity() {
                         showProfileActionsDialog(profiles[index])
                     }
                 }
-                .setNegativeButton("Close", null)
+                .setNegativeButton(R.string.action_close, null)
                 .show()
         }
 
         private fun promptSaveProfile() {
             val context = requireContext()
-            val input = android.widget.EditText(context).apply { hint = "e.g. My Car" }
+            val input = android.widget.EditText(context).apply { hint = getString(R.string.settings_profile_hint) }
             android.app.AlertDialog.Builder(context)
-                .setTitle("Save current settings as")
+                .setTitle(R.string.settings_save_current_as)
                 .setView(input)
-                .setPositiveButton("Save") { _, _ ->
+                .setPositiveButton(R.string.action_save) { _, _ ->
                     val name = input.text.toString().trim()
                     if (name.isNotEmpty()) {
                         CarProfiles.saveProfile(context, name)
-                        Toast.makeText(context, "Saved \"$name\"", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, getString(R.string.settings_profile_saved, name), Toast.LENGTH_SHORT).show()
                     }
                 }
-                .setNegativeButton("Cancel", null)
+                .setNegativeButton(R.string.action_cancel, null)
                 .show()
         }
 
@@ -154,42 +189,46 @@ class SettingsActivity : AppCompatActivity() {
             val context = requireContext()
             android.app.AlertDialog.Builder(context)
                 .setTitle(name)
-                .setItems(arrayOf("Load", "Delete")) { _, which ->
+                .setItems(arrayOf(getString(R.string.action_load), getString(R.string.action_delete))) { _, which ->
                     if (which == 0) {
-                        CarProfiles.loadProfile(context, name)
-                        Toast.makeText(context, "Loaded \"$name\" -- reconnecting if AA is active", Toast.LENGTH_SHORT).show()
+                        suppressReconnectListener = true
+                        try {
+                            CarProfiles.loadProfile(context, name)
+                        } finally {
+                            suppressReconnectListener = false
+                        }
+                        preferenceScreen = null
+                        addPreferencesFromResource(dev.caraalink.R.xml.root_preferences)
+                        bindPreferences()
+                        Toast.makeText(context, getString(R.string.settings_profile_loaded, name), Toast.LENGTH_SHORT).show()
+                        val reconnect = dev.caraalink.aa.AaReconnectBus.onVideoSettingsChanged
+                        if (reconnect != null) {
+                            Toast.makeText(context, R.string.settings_reconnecting, Toast.LENGTH_SHORT).show()
+                            reconnect()
+                        }
                     } else {
                         CarProfiles.deleteProfile(context, name)
-                        Toast.makeText(context, "Deleted \"$name\"", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, getString(R.string.settings_profile_deleted, name), Toast.LENGTH_SHORT).show()
                     }
                 }
-                .setNegativeButton("Cancel", null)
+                .setNegativeButton(R.string.action_cancel, null)
                 .show()
         }
 
         private fun updateBackgroundSummary() {
             val set = CarHomePresentation.backgroundFile(requireContext()).exists()
             findPreference<Preference>("car_background")?.summary =
-                if (set) "Custom photo set" else "Pick a photo for the car home screen"
+                getString(if (set) R.string.settings_background_custom else R.string.pref_background_summary)
             findPreference<Preference>("car_background_reset")?.isVisible = set
         }
 
-        /**
-         * Shows the actual computed density value so the owner can see what's
-         * really being sent while calibrating manually -- empirically (not
-         * the simple dp=px*density/160 model originally assumed), a HIGHER
-         * declared density makes AA's UI look SMALLER on a real car screen,
-         * confirmed from live testing. No confirmed correct target value
-         * yet, so this doesn't change the formula, just makes the current
-         * number visible instead of hidden.
-         */
         private fun updateDpiSummary() {
-            val context = requireContext()
-            val config = dev.caraalink.aa.AaServiceDiscovery.configFromSettings(context)
+            val ctx = requireContext()
+            val config = dev.caraalink.aa.AaServiceDiscovery.configFromSettings(ctx)
             findPreference<androidx.preference.SwitchPreferenceCompat>("video_dpi_auto")?.summary =
-                "Scale density to the chosen resolution (currently sending density=${config.density})"
+                getString(R.string.settings_dpi_auto_current, config.density)
             findPreference<Preference>("video_dpi_manual")?.summary =
-                "Only used when auto-detect is off (currently sending density=${config.density})"
+                getString(R.string.settings_dpi_manual_current, AppSettings.manualVideoDpi(ctx))
         }
     }
 }

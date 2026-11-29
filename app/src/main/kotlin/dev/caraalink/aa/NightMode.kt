@@ -26,7 +26,9 @@ object NightMode {
         val siderealDegrees = (18.697374558 + 24.06570982441908 * n) * 15
         val hourAngle = Math.toRadians(siderealDegrees + longitude - rightAscension)
         val lat = Math.toRadians(latitude)
-        val altitude = Math.toDegrees(asin(sin(lat) * sin(declination) + cos(lat) * cos(declination) * cos(hourAngle)))
+        val sinAltitude = (sin(lat) * sin(declination) + cos(lat) * cos(declination) * cos(hourAngle))
+            .coerceIn(-1.0, 1.0)
+        val altitude = Math.toDegrees(asin(sinAltitude))
         return altitude < -0.833
     }
 }

@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
+import dev.caraalink.R
 import dev.caraalink.settings.AppSettings
 
 /**
@@ -45,6 +46,13 @@ object PerfStats {
     private val aa = FrameRateCounter()
     @Volatile var mirrorFramesDropped = 0L
     @Volatile var aaReconnects = 0
+    @Volatile var activeVideoMode: String = "IDLE"
+    @Volatile var activeCarResolution: String = "-"
+
+    val mirrorFps: Float get() = mirror.fps
+    val mirrorKbps: Float get() = mirror.kbps
+    val aaFps: Float get() = aa.fps
+    val aaKbps: Float get() = aa.kbps
 
     // AaVideoDecoder.feed() path, one counter per outcome so a silent
     // input-buffer miss (previously indistinguishable from a normal
@@ -65,21 +73,32 @@ object PerfStats {
     fun recordAaDecodeException() { aaDecodeExceptions++ }
     fun recordAaFrameRendered() { aaFramesRendered++ }
 
-    fun summary(): String {
+    fun summary(context: Context): String {
         val parts = mutableListOf<String>()
-        if (mirror.fps > 0) parts += "Mirror ${mirror.fps.toInt()}fps/${mirror.kbps.toInt()}kbps"
-        if (aa.fps > 0) parts += "AA ${aa.fps.toInt()}fps/${aa.kbps.toInt()}kbps"
-        if (mirrorFramesDropped > 0) parts += "dropped $mirrorFramesDropped"
-        if (aaReconnects > 0) parts += "AA reconnects $aaReconnects"
+        if (mirror.fps > 0) parts += context.getString(R.string.hud_mirror, mirror.fps.toInt(), mirror.kbps.toInt())
+        if (aa.fps > 0) parts += context.getString(R.string.hud_aa, aa.fps.toInt(), aa.kbps.toInt())
+        if (mirrorFramesDropped > 0) parts += context.getString(R.string.hud_dropped, mirrorFramesDropped)
+        if (aaReconnects > 0) parts += context.getString(R.string.hud_aa_reconnects, aaReconnects)
         if (aaAccessUnitsReceived > 0) {
-            parts += aaDecodeSummary()
+            parts += aaDecodeSummary(context)
         }
-        return if (parts.isEmpty()) "No active stream" else parts.joinToString("  ")
+        return if (parts.isEmpty()) context.getString(R.string.hud_no_stream) else parts.joinToString("  ")
     }
 
-    fun aaDecodeSummary(): String =
-        "AA decode: recv=$aaAccessUnitsReceived sub=$aaSubmitted " +
-            "miss=$aaInputBufferUnavailable exc=$aaDecodeExceptions rend=$aaFramesRendered"
+    fun aaDecodeSummary(context: Context? = null): String =
+        if (context != null) {
+            context.getString(
+                R.string.hud_aa_decode,
+                aaAccessUnitsReceived,
+                aaSubmitted,
+                aaInputBufferUnavailable,
+                aaDecodeExceptions,
+                aaFramesRendered,
+            )
+        } else {
+            "AA decode: recv=$aaAccessUnitsReceived sub=$aaSubmitted " +
+                "miss=$aaInputBufferUnavailable exc=$aaDecodeExceptions rend=$aaFramesRendered"
+        }
 
     /**
      * Adds a small translucent HUD to [root] when Settings > Debug >
@@ -98,7 +117,7 @@ object PerfStats {
         val handler = Handler(Looper.getMainLooper())
         val tick = object : Runnable {
             override fun run() {
-                text.text = summary()
+                text.text = summary(context)
                 handler.postDelayed(this, 500)
             }
         }

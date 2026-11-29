@@ -59,4 +59,63 @@ class AaServiceDiscoveryTest {
         assertEquals(0, widthMargin)
         assertEquals(0, heightMargin)
     }
+
+    @Test
+    fun `default audio mode advertises media, guidance, and system audio sinks`() {
+        val response = AaProtobuf.parse(AaServiceDiscovery.build(AaServiceDiscovery.Config(phoneMediaAudio = false)))
+        val services = response.filter { it.number == 1 }.map { AaProtobuf.parse(it.bytes!!) }
+        fun audioService(channelId: Int) = services.first { svc -> svc.first { it.number == 1 }.varint == channelId.toLong() }
+
+        val mediaSink = AaProtobuf.parse(audioService(AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO).first { it.number == 3 }.bytes!!)
+        val mediaCfg = AaProtobuf.parse(mediaSink.first { it.number == 3 }.bytes!!)
+        assertEquals(AaServiceDiscovery.CODEC_AUDIO_AAC_LC.toLong(), mediaSink.first { it.number == 1 }.varint)
+        assertEquals(AaServiceDiscovery.AUDIO_STREAM_MEDIA.toLong(), mediaSink.first { it.number == 2 }.varint)
+        assertEquals(48_000L to 2L, mediaCfg.first { it.number == 1 }.varint to mediaCfg.first { it.number == 3 }.varint)
+
+        val guidanceSink = AaProtobuf.parse(audioService(AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO).first { it.number == 3 }.bytes!!)
+        val guidanceCfg = AaProtobuf.parse(guidanceSink.first { it.number == 3 }.bytes!!)
+        assertEquals(AaServiceDiscovery.CODEC_AUDIO_PCM.toLong(), guidanceSink.first { it.number == 1 }.varint)
+        assertEquals(AaServiceDiscovery.AUDIO_STREAM_GUIDANCE.toLong(), guidanceSink.first { it.number == 2 }.varint)
+        assertEquals(16_000L to 1L, guidanceCfg.first { it.number == 1 }.varint to guidanceCfg.first { it.number == 3 }.varint)
+
+        val systemSink = AaProtobuf.parse(audioService(AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO).first { it.number == 3 }.bytes!!)
+        val systemCfg = AaProtobuf.parse(systemSink.first { it.number == 3 }.bytes!!)
+        assertEquals(AaServiceDiscovery.CODEC_AUDIO_PCM.toLong(), systemSink.first { it.number == 1 }.varint)
+        assertEquals(AaServiceDiscovery.AUDIO_STREAM_SYSTEM.toLong(), systemSink.first { it.number == 2 }.varint)
+        assertEquals(16_000L to 1L, systemCfg.first { it.number == 1 }.varint to systemCfg.first { it.number == 3 }.varint)
+    }
+
+    @Test
+    fun `phone-plays-audio mode omits guidance and system channels 5 and 6`() {
+        val response = AaProtobuf.parse(AaServiceDiscovery.build(AaServiceDiscovery.Config(phoneMediaAudio = true)))
+        val channelIds = response.filter { it.number == 1 }.map { AaProtobuf.parse(it.bytes!!).first { f -> f.number == 1 }.varint }
+        org.junit.Assert.assertFalse(AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO.toLong() in channelIds)
+        org.junit.Assert.assertFalse(AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO.toLong() in channelIds)
+    }
+
+    @Test
+    fun `input source service advertises native car hardware keycodes`() {
+        val response = AaProtobuf.parse(AaServiceDiscovery.build(AaServiceDiscovery.Config()))
+        val inputSvc = response.filter { it.number == 1 }.map { AaProtobuf.parse(it.bytes!!) }
+            .first { svc -> svc.first { it.number == 1 }.varint == AaServiceDiscovery.CHANNEL_INPUT_SOURCE.toLong() }
+        val inputSource = AaProtobuf.parse(inputSvc.first { it.number == 4 }.bytes!!)
+        val keycodes = inputSource.filter { it.number == 1 }.map { it.varint.toInt() }
+        for (expected in listOf(3, 4, 85, 87, 88, 231)) {
+            org.junit.Assert.assertTrue("Missing keycode $expected in $keycodes", expected in keycodes)
+        }
+    }
+
+    @Test
+    fun `bluetooth service is advertised only when car Bluetooth MAC is provided`() {
+        val withoutBt = AaProtobuf.parse(AaServiceDiscovery.build(AaServiceDiscovery.Config(carBluetoothAddress = null)))
+        val withoutIds = withoutBt.filter { it.number == 1 }.map { AaProtobuf.parse(it.bytes!!).first { f -> f.number == 1 }.varint }
+        org.junit.Assert.assertFalse(AaServiceDiscovery.CHANNEL_BLUETOOTH.toLong() in withoutIds)
+
+        val withBt = AaProtobuf.parse(AaServiceDiscovery.build(AaServiceDiscovery.Config(carBluetoothAddress = "AA:BB:CC:DD:EE:FF")))
+        val btSvc = withBt.filter { it.number == 1 }.map { AaProtobuf.parse(it.bytes!!) }
+            .first { svc -> svc.first { it.number == 1 }.varint == AaServiceDiscovery.CHANNEL_BLUETOOTH.toLong() }
+        val btBody = AaProtobuf.parse(btSvc.first { it.number == 6 }.bytes!!)
+        assertEquals("AA:BB:CC:DD:EE:FF", AaProtobuf.utf8(btBody.first { it.number == 1 }))
+        assertEquals(AaServiceDiscovery.PAIRING_METHOD_PIN.toLong(), btBody.first { it.number == 2 }.varint)
+    }
 }

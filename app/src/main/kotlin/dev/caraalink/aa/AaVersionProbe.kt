@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * discovery, no channel opens.
  */
 class AaVersionProbe(
-    private val context: Context,
+    context: Context,
     private val config: Config = Config(),
 ) {
 
@@ -46,7 +46,7 @@ class AaVersionProbe(
             private set
     }
 
-    private val logger = DiagnosticLogger(context, "aa-version")
+    private val logger = DiagnosticLogger(context.applicationContext, "aa-version")
     private val running = AtomicBoolean(false)
     private var socket: Socket? = null
     private var worker: Thread? = null

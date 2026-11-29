@@ -4,12 +4,29 @@ import android.content.Context
 import android.graphics.Color
 import android.hardware.usb.UsbAccessory
 import android.media.projection.MediaProjection
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
+import dev.caraalink.R
+import dev.caraalink.aa.AaPassthroughPolicy
+import dev.caraalink.aa.AaReconnectBus
+import dev.caraalink.aa.AaServiceDiscovery
+import dev.caraalink.aa.AaSessionProbe
+import dev.caraalink.aa.AaVideoDecoder
+import dev.caraalink.aa.AaWatchdogPolicy
+import dev.caraalink.aa.HeadUnitVideoGuard
+import dev.caraalink.aa.PassthroughCircuitBreaker
+import dev.caraalink.accessibility.HeadUnitServerLauncher
 import dev.caraalink.connection.ConnectionPhase
 import dev.caraalink.connection.ConnectionStateHolder
-import dev.caraalink.R
 import dev.caraalink.diagnostics.DiagnosticLogger
+import dev.caraalink.diagnostics.PerfStats
+import dev.caraalink.settings.AppSettings
 import dev.caraalink.usb.UsbAccessoryConnection
+import dev.caraalink.video.AaDirectTouchRouter
+import dev.caraalink.video.AdaptiveBitrateController
 import dev.caraalink.video.CarDisplay
 import dev.caraalink.video.CarHomePresentation
 import dev.caraalink.video.CarVideoEncoder
@@ -21,7 +38,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * One connection to the head unit: ADB transport, PXC control, mirror
- * control/data, H.264 encoder and what's on the car screen.
+ * control/data, H.264 encoder (or Direct H.264 Passthrough for native AA)
+ * and what's on the car screen.
  */
 class CarSession(
     private val context: Context,
@@ -35,22 +53,78 @@ class CarSession(
         fun back()
     }
 
+    private enum class VideoSourceMode { ENCODER, AA_PASSTHROUGH }
+
     private val logger = DiagnosticLogger(context, "car-session")
     private var transport: AdbTransport? = null
     private var config: CaptureConfig? = null
     private var lastBitRate: Int = -1
     private var encoder: VideoEncoder? = null
+    @Volatile private var encoderGeneration = 0L
     private var pxc: PxcChannel? = null
     private val features = CarFeatures(context)
     private val display = CarDisplay(context, listOf(
-        CarHomePresentation.Tile("Android Auto", R.drawable.ic_tile_android_auto, Color.parseColor("#1E8E3E")) { openAndroidAuto() },
-        CarHomePresentation.Tile("Phone screen", R.drawable.ic_tile_phone_screen, Color.parseColor("#1A73E8")) { openMirror() },
-        CarHomePresentation.Tile("Settings", R.drawable.ic_tile_settings, Color.parseColor("#5F6368")) { showSettings() },
+        CarHomePresentation.Tile(context.getString(R.string.tile_android_auto), R.drawable.ic_tile_android_auto, Color.parseColor("#1E8E3E")) { openAndroidAuto() },
+        CarHomePresentation.Tile(context.getString(R.string.tile_phone_screen), R.drawable.ic_tile_phone_screen, Color.parseColor("#1A73E8")) { openMirror() },
+        CarHomePresentation.Tile(context.getString(R.string.tile_settings), R.drawable.ic_tile_settings, Color.parseColor("#5F6368")) { showSettings() },
     ), onBack = { phone.back() }, onExit = ::exitToHome)
 
-    private fun exitToHome(): Unit { display.showHome() }
+    @Volatile private var videoSourceMode = VideoSourceMode.ENCODER
+    @Volatile private var passthroughBlacklistedForSession = false
+    @Volatile private var passthroughFirstFrameAtMs = 0L
+    @Volatile private var lastAaProbeStoppedAtMs = 0L
 
+    internal fun videoSourceModeNameForTest(): String = videoSourceMode.name
+    internal fun isPassthroughBlacklistedForTest(): Boolean = passthroughBlacklistedForSession
 
+    private val skipPassthroughForSession = PassthroughCircuitBreaker.consumeSkipForReconnect()
+
+    private val aaTouchRouter = AaDirectTouchRouter(
+        onSendTouch = { pointers, actionIndex, action ->
+            activeAaProbe()?.sendTouch(pointers, actionIndex, action)
+        },
+        onEscapeToHome = {
+            aaWatchdog.post { exitToHome() }
+        },
+    )
+
+    private fun activeAaProbe(): AaSessionProbe? {
+        val owned = ownedAaProbe
+        if (owned != null && !owned.isAlive) {
+            ownedAaProbe = null
+        }
+        return ownedAaProbe ?: AaSessionProbe.active?.takeIf { !it.isPreview && it.isAlive }
+    }
+
+    private fun stopActiveAaProbe() {
+        val probe = ownedAaProbe ?: AaSessionProbe.active?.takeIf { !it.isPreview }
+        ownedAaProbe = null
+        if (probe != null) {
+            lastAaProbeStoppedAtMs = SystemClock.elapsedRealtime()
+            probe.onStopped = null
+            probe.detachVideoSinks()
+            probe.stop()
+        }
+    }
+
+    private fun exitToHome(): Unit {
+        aaTouchRouter.reset()
+        aaWatchdog.removeCallbacks(coldStartFallbackRunnable)
+        aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
+        val ownedCb = ownedReconnectCallback
+        if (ownedCb != null && AaReconnectBus.onVideoSettingsChanged === ownedCb) {
+            AaReconnectBus.onVideoSettingsChanged = null
+        }
+        ownedReconnectCallback = null
+        stopActiveAaProbe()
+        if (videoSourceMode == VideoSourceMode.AA_PASSTHROUGH) {
+            switchToEncoderMode(keepProbe = false, showHome = true)
+        } else {
+            display.showHome()
+        }
+    }
+
+    private val lifecycleLock = Any()
     private val frameLock = Any()
     @Volatile private var dataStream: MirrorStream? = null
     private var codecConfig: ByteArray? = null
@@ -60,34 +134,76 @@ class CarSession(
     private var framesEncoded = 0L
     private var frameRequests = 0L
     private var pendingRequests = 0
+    private var oldestPendingAtMs = 0L
     private var waitingForKey = true
     private var lastKeyFrame: ByteArray? = null
-    // Confirmed from a real log (chatgpt-status.md "starvation" finding):
-    // of 7303 total frame responses in one session, only 2777 were a fresh
-    // encode -- the rest were this starvation fallback, and it was always
-    // resending lastKeyFrame specifically, however old that keyframe was
-    // relative to whatever the car had most recently been shown. Repeating
-    // the actual last frame we sent (key or not) instead keeps every
-    // fallback response the freshest thing the car has already seen, rather
-    // than yanking the picture back to an arbitrarily older keyframe.
     private var lastSentFrame: ByteArray? = null
-    // At most one starvation replay per encoded frame. Re-sending the same
-    // cached H.264 access unit on every pull can make moving scenes visibly
-    // loop/stutter while the encoder is behind.
     private var lastStarvationRepeat: ByteArray? = null
+    private var repeatsSent = 0L
+    private var bitrateController: AdaptiveBitrateController? = null
+    private val bitrateAdapt = Handler(Looper.getMainLooper())
+    private val debugTelemetryTick: Runnable = object : Runnable {
+        override fun run() {
+            if (released) return
+            if (AppSettings.debugMode(context)) {
+                val snap = ConnectionStateHolder.snapshot
+                val (sent, encoded, reqs, qSize, backlog) = synchronized(frameLock) {
+                    arrayOf(framesSent, framesEncoded, frameRequests, pullQueue.size.toLong(), dataStream?.backlogBytes()?.toLong() ?: 0L)
+                }
+                val carRes = config?.let { "${it.width}x${it.height}(enc=${it.encodeWidth}x${it.encodeHeight})" } ?: "-"
+                logger.log(
+                    "[telemetry] mode=$videoSourceMode car=$carRes " +
+                        "mirror=${PerfStats.mirrorFps.toInt()}fps/${PerfStats.mirrorKbps.toInt()}kbps " +
+                        "aa=${PerfStats.aaFps.toInt()}fps/${PerfStats.aaKbps.toInt()}kbps " +
+                        "sent=$sent enc=$encoded req=$reqs q=$qSize backlog=${backlog}B drops=${PerfStats.mirrorFramesDropped} " +
+                        "usbRx=${snap.bytesRead} usbTx=${snap.bytesWritten} phase=${snap.phase}",
+                )
+            }
+            bitrateAdapt.postDelayed(this, DEBUG_TELEMETRY_INTERVAL_MS)
+        }
+    }
+    private val bitrateAdaptTick = object : Runnable {
+        override fun run() {
+            if (released || videoSourceMode != VideoSourceMode.ENCODER) return
+            val enc = encoder ?: return
+            val (sent, repeats) = synchronized(frameLock) { framesSent to repeatsSent }
+            val decision = bitrateController?.update(sent, repeats)
+            if (decision?.changedBitrate != null) {
+                enc.setBitrate(decision.changedBitrate)
+                logger.log("bitrateAdapt: repeatRatio=${"%.2f".format(decision.repeatRatio)} -> ${decision.changedBitrate / 1000}kbps")
+            } else if (decision != null && decision.repeatRatio >= BITRATE_ADAPT_LOG_REPEAT_RATIO) {
+                logger.log("bitrateAdapt: repeatRatio=${"%.2f".format(decision.repeatRatio)} (${bitrateController?.currentBitrate?.div(1000)}kbps unchanged)")
+            }
+            bitrateAdapt.postDelayed(this, BITRATE_ADAPT_INTERVAL_MS)
+        }
+    }
 
     fun start(): Boolean {
         val conn = UsbAccessoryConnection.open(context, accessory) ?: run {
             logger.log("openAccessory() returned null")
+            release()
             return false
         }
         logger.log("Opened accessory ${accessory.manufacturer}/${accessory.model}")
+        if (AppSettings.debugMode(context)) {
+            logger.log("Debug mode active -- session startup snapshot:\n${DiagnosticLogger.buildDiagnosticSnapshot(context)}")
+        }
+        bitrateAdapt.removeCallbacks(debugTelemetryTick)
+        bitrateAdapt.postDelayed(debugTelemetryTick, DEBUG_TELEMETRY_INTERVAL_MS)
         ConnectionStateHolder.update {
             it.copy(phase = ConnectionPhase.ATTACHED, accessoryManufacturer = accessory.manufacturer,
-                accessoryModel = accessory.model, lastError = null)
+                accessoryModel = accessory.model, lastError = null, reconnectAttempts = 0)
         }
         features.start()
-        val pxc = PxcChannel(logger, { info -> onClientInfo(info) }, features::replyBody).also { this.pxc = it }
+        val pxc = PxcChannel(
+            logger = logger,
+            onClientInfo = { info -> onClientInfo(info) },
+            replyBody = features::replyBody,
+            onBluetoothAddress = { mac ->
+                CarScreenInfo.updateBluetoothAddress(mac)
+                logger.log("Car Bluetooth MAC from PXC: $mac")
+            },
+        ).also { this.pxc = it }
         val ctrl = MirrorControlChannel(logger, this, context)
         val data = MirrorDataChannel(logger, this)
         transport = AdbTransport(conn, logger, { service ->
@@ -99,8 +215,23 @@ class CarSession(
             }
         }) { reason ->
             Log.i(TAG, "transport closed: $reason")
+            val breakerAction = PassthroughCircuitBreaker.recordDisconnect(
+                context = context,
+                passthroughStartedAtMs = passthroughFirstFrameAtMs,
+                nowMs = SystemClock.elapsedRealtime(),
+                reason = reason,
+            )
+            if (breakerAction == PassthroughCircuitBreaker.Action.AUTO_DISABLED_PASSTHROUGH) {
+                logger.log("Head unit protection tripped: auto-disabled aa_direct_h264 after repeated quick drops")
+                notifyPassthroughAutoDisabled()
+            } else if (breakerAction == PassthroughCircuitBreaker.Action.SKIP_NEXT_RECONNECT) {
+                logger.log("Head unit protection: quick drop in AA_PASSTHROUGH -- next reconnect will use safe ENCODER")
+            }
             release()
-            ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.ERROR, lastError = reason) }
+            val phase = if (reason == "stopped by user") ConnectionPhase.DISCONNECTED else ConnectionPhase.ERROR
+            ConnectionStateHolder.update {
+                it.copy(phase = phase, lastError = if (phase == ConnectionPhase.ERROR) reason else null)
+            }
             onEnded(reason)
         }.also { it.start() }
         startWeatherUpdates()
@@ -126,25 +257,51 @@ class CarSession(
     }
 
     fun setProjection(projection: MediaProjection) {
+        projectionRequestInFlight = false
         val show = mirrorWanted
         mirrorWanted = false
         display.setProjection(projection, showMirrorNow = show)
         logger.log("Screen capture granted (showMirror=$show)")
     }
 
-    private fun release() {
-        aaWatchdog.removeCallbacks(aaWatchdogTick)
-        dev.caraalink.aa.AaReconnectBus.onVideoSettingsChanged = null
-        dev.caraalink.aa.AaSessionProbe.active?.stop()
+    fun cancelMirrorRequest() {
+        projectionRequestInFlight = false
+        if (!mirrorWanted) return
+        mirrorWanted = false
+        display.setStatus(context.getString(R.string.car_connected))
+        logger.log("Screen capture denied/cancelled by user")
+    }
+
+    private fun release() = synchronized(lifecycleLock) {
+        if (released) return
+        released = true
+        openingAa = false
+        projectionRequestInFlight = false
+        mirrorWanted = false
+        aaRestartPending = false
+        aaTouchRouter.reset()
+        CarScreenInfo.clearBluetoothAddress()
+        aaWatchdog.removeCallbacksAndMessages(null)
+        watchdog.removeCallbacksAndMessages(null)
+        bitrateAdapt.removeCallbacks(bitrateAdaptTick)
+        bitrateAdapt.removeCallbacks(debugTelemetryTick)
+        PerfStats.activeVideoMode = "IDLE"
+        PerfStats.activeCarResolution = "-"
+        bitrateController = null
+        val ownedCb = ownedReconnectCallback
+        if (ownedCb != null && AaReconnectBus.onVideoSettingsChanged === ownedCb) {
+            AaReconnectBus.onVideoSettingsChanged = null
+        }
+        ownedReconnectCallback = null
+        stopActiveAaProbe()
         aaDecoder?.stop()
         aaDecoder = null
         weatherThread?.interrupt()
         weatherThread = null
-        android.os.Handler(android.os.Looper.getMainLooper()).post { features.stop() }
-        encoder?.release()
-        encoder = null
+        Handler(Looper.getMainLooper()).post { features.stop() }
+        releaseEncoder()
         display.release()
-        synchronized(frameLock) { dataStream = null; pullQueue.clear() }
+        synchronized(frameLock) { dataStream = null; pullQueue.clear(); pendingRequests = 0 }
     }
 
     private fun onClientInfo(info: JSONObject) {
@@ -152,38 +309,103 @@ class CarSession(
             "mirror=${info.optBoolean("supportScreenMirroring")} touch=${info.optBoolean("supportScreenTouch")}")
     }
 
-    // --- car home screen actions ---
+    // --- car home screen & AA lifecycle ---
 
-    private var aaDecoder: dev.caraalink.aa.AaVideoDecoder? = null
-
-    /**
-     * Starts the real AA receiver (dev.caraalink.aa.AaSessionProbe -- the
-     * old AaTlsReceiver above this comment used to be wired here, but it's
-     * a dead end that never got past a raw TLS handshake; superseded) and
-     * shows its decoded video + live touch on the car's own screen, at
-     * whatever resolution Settings > Video actually negotiates. Audio plays
-     * on the *phone's* speaker -- CarbitLink's own wire protocol doesn't
-     * carry audio to the car at all yet (not implemented anywhere, mirroring
-     * included), so that's a separate, later piece of work.
-     */
-    // Confirmed from a real logcat capture: openAndroidAuto()'s only guard
-    // was checking AaSessionProbe.active on the CALLING thread, but the
-    // probe itself isn't created until partway through the background
-    // Thread below -- a real gap where `active` is still null (old probe
-    // just stopped, new one not constructed yet) that TWO calls can both
-    // walk through at once (e.g. the watchdog's own restart racing a tap on
-    // the AA tile a moment later). Both then ran their own independent
-    // accessibility-toggle check concurrently -- one's "server not up, tap
-    // Start" stepped on the other's freshly-started session by tapping
-    // "Stop" on it instead (the overflow menu read stale "on" state),
-    // killing a session that had just barely connected (session failed:
-    // Connection reset, immediately after that tap, logged live).
+    @Volatile private var aaDecoder: AaVideoDecoder? = null
+    @Volatile private var ownedAaProbe: AaSessionProbe? = null
+    @Volatile private var ownedReconnectCallback: (() -> Unit)? = null
     @Volatile private var openingAa = false
+    @Volatile private var aaRestartPending = false
+    @Volatile private var released = false
     private val aaServerRecoveryRequested = AtomicBoolean(false)
 
+    private val aaWatchdog = Handler(Looper.getMainLooper())
+
+    private val coldStartFallbackRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (released || videoSourceMode != VideoSourceMode.AA_PASSTHROUGH) return
+            if (openingAa || aaRestartPending) {
+                // Do not abort an in-flight Head Unit Server launch or recovery; check again after grace.
+                aaWatchdog.postDelayed(this, PASSTHROUGH_COLD_START_FALLBACK_MS)
+                return
+            }
+            val probe = activeAaProbe()
+            if (probe == null || !probe.hasReceivedVideo) {
+                logger.log("AA passthrough cold-start fallback (${PASSTHROUGH_COLD_START_FALLBACK_MS}ms with no video) -> switching to ENCODER")
+                switchToEncoderMode(keepProbe = probe != null, showHome = probe == null)
+            }
+        }
+    }
+
+    private val passthroughIdrTimeoutRunnable = Runnable {
+        if (released || videoSourceMode != VideoSourceMode.AA_PASSTHROUGH) return@Runnable
+        val stillWaiting = synchronized(frameLock) { waitingForKey || discardingUntilKeyframe }
+        if (!stillWaiting) return@Runnable
+        logger.log("AA passthrough Rule B timeout (${PASSTHROUGH_IDR_TIMEOUT_MS}ms without natural IDR) -> blacklisting passthrough for session & switching to ENCODER")
+        passthroughBlacklistedForSession = true
+        switchToEncoderMode(keepProbe = true, showHome = false)
+    }
+
+    private fun isPassthroughEligible(capture: CaptureConfig? = config): Boolean {
+        if (skipPassthroughForSession) return false
+        val aaConfig = activeAaProbe()?.negotiatedConfig ?: AaServiceDiscovery.configFromSettings(context)
+        return AaPassthroughPolicy.isEligible(
+            enabled = AppSettings.aaDirectH264(context),
+            blacklistedForSession = passthroughBlacklistedForSession,
+            captureConfig = capture,
+            aaConfig = aaConfig,
+            transparentMode = AppSettings.aaTransparentMode(context),
+            debugOverlayEnabled = AppSettings.debugOverlay(context),
+        )
+    }
+
+    private fun notifyPassthroughAutoDisabled() {
+        runCatching {
+            val nm = context.getSystemService(android.app.NotificationManager::class.java) ?: return
+            val notification = androidx.core.app.NotificationCompat.Builder(context, "usb_link")
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle(context.getString(R.string.hu_safety_passthrough_disabled_title))
+                .setContentText(context.getString(R.string.hu_safety_passthrough_disabled_text))
+                .setAutoCancel(true)
+                .build()
+            nm.notify(NOTIFICATION_ID_HU_SAFETY, notification)
+        }
+    }
+
+    private fun configureTouchRouter(capture: CaptureConfig?, aaConfig: AaServiceDiscovery.Config) {
+        val c = capture ?: return
+        val transparent = AppSettings.aaTransparentMode(context)
+        val fillMode = AppSettings.aaFillMode(context)
+        // Match CarDisplay.attach()'s virtual display density and AaCarPresentation's dp(8)/dp(44) ⌂ bounds.
+        val dpi = (minOf(c.encodeWidth, c.encodeHeight) / 720f * 213).toInt().coerceIn(120, 320)
+        val density = dpi / 160f
+        val scaleX = c.width.toFloat() / c.encodeWidth.coerceAtLeast(1)
+        val scaleY = c.height.toFloat() / c.encodeHeight.coerceAtLeast(1)
+        val marginX = (8f * density * scaleX).toInt()
+        val marginY = (8f * density * scaleY).toInt()
+        val sizeX = (44f * density * scaleX).toInt()
+        val sizeY = (44f * density * scaleY).toInt()
+        aaTouchRouter.configure(
+            carWidth = c.width,
+            carHeight = c.height,
+            videoWidth = aaConfig.resolution.width,
+            videoHeight = aaConfig.resolution.height,
+            widthMargin = aaConfig.widthMargin,
+            heightMargin = aaConfig.heightMargin,
+            fillMode = fillMode,
+            transparentMode = transparent,
+            homeButtonLeft = marginX,
+            homeButtonTop = marginY,
+            homeButtonRight = marginX + sizeX,
+            homeButtonBottom = marginY + sizeY,
+        )
+    }
+
     private fun openAndroidAuto() {
-        if (dev.caraalink.aa.AaSessionProbe.active != null) {
-            display.setStatus("AA: already running")
+        if (released) return
+        if (activeAaProbe() != null) {
+            aaRestartPending = false
+            display.setStatus(context.getString(R.string.car_aa_already_running))
             showAaSurface()
             return
         }
@@ -194,323 +416,485 @@ class CarSession(
             }
             openingAa = true
         }
-        display.setStatus("AA: checking head unit server…")
+        display.setStatus(context.getString(R.string.car_aa_checking_server))
         logger.log("openAndroidAuto: checking 127.0.0.1:5277 before starting")
         Thread({
-            fun serverUp() = isListening(5277)
-            var up = serverUp()
-            if (!up) {
-                if (dev.caraalink.settings.AppSettings.autoStartHeadUnitServer(context)) {
-                    // Start is state-aware: it taps only when AA's menu says
-                    // the server is off. A failed TCP probe alone must never
-                    // trigger a Stop action on an enabled server.
-                    logger.log("openAndroidAuto: server not accepting TCP -- requesting safe start")
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        display.setStatus("AA: starting head unit server…")
-                        dev.caraalink.accessibility.HeadUnitServerLauncher.start(context)
-                    }
-                    Thread.sleep(2500)
-                    up = serverUp()
-                    if (!up) logger.log("openAndroidAuto: server did not accept TCP after start request; continuing without another toggle")
-                } else {
-                    // "Auto-start head unit server" is off (Settings > Connection) --
-                    // the owner wants to flip AA's developer-mode switch themselves,
-                    // not have this app drive the accessibility service for them.
-                    // Just tell them, same notification the "service not enabled"
-                    // path already uses, no accessibility automation triggered.
-                    logger.log("openAndroidAuto: server not listening, auto-start disabled -- notifying only")
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        display.setStatus("AA: start the head unit server on your phone")
-                        dev.caraalink.accessibility.HeadUnitServerLauncher.notifyOpenAndroidAutoManually(context)
+            try {
+                fun serverUp() = isListening(5277)
+                var up = serverUp()
+                if (!up) {
+                    if (AppSettings.autoStartHeadUnitServer(context)) {
+                        logger.log("openAndroidAuto: server not accepting TCP -- requesting safe start")
+                        aaWatchdog.post {
+                            if (!released) {
+                                display.setStatus(context.getString(R.string.car_aa_starting_server))
+                                HeadUnitServerLauncher.start(context)
+                            }
+                        }
+                        val deadline = SystemClock.elapsedRealtime() + AA_SERVER_POLL_TIMEOUT_MS
+                        while (!released && !up && SystemClock.elapsedRealtime() < deadline) {
+                            Thread.sleep(AA_SERVER_POLL_INTERVAL_MS)
+                            up = serverUp()
+                        }
+                        if (!up) logger.log("openAndroidAuto: server did not accept TCP within ${AA_SERVER_POLL_TIMEOUT_MS}ms; continuing without another toggle")
+                    } else {
+                        logger.log("openAndroidAuto: server not listening, auto-start disabled -- notifying only")
+                        aaWatchdog.post {
+                            if (!released) {
+                                if (videoSourceMode == VideoSourceMode.AA_PASSTHROUGH) {
+                                    switchToEncoderMode(keepProbe = false, showHome = true)
+                                } else {
+                                    display.showHome()
+                                }
+                                display.setStatus(context.getString(R.string.car_aa_start_manually))
+                                HeadUnitServerLauncher.notifyOpenAndroidAutoManually(context)
+                            }
+                        }
+                        return@Thread
                     }
                 }
-            }
-            // Confirmed from a real logcat capture: exiting AA closes our
-            // socket, which kicks off gearhead's OWN teardown of the whole
-            // car-projection session (releases automotive projection, tears
-            // down its displays, disconnects its car-client connector --
-            // that disconnect logged TWICE, ~2.1s apart). The dev-mode
-            // socket (127.0.0.1:5277) stays listening the whole time since
-            // only the specific session tore down, not the server itself --
-            // so reopening right after exit used to skip straight to a new
-            // AaSessionProbe with no delay at all, landing while gearhead's
-            // teardown was still mid-flight (its window manager was still
-            // "tearing down a window that's still in use" a second after
-            // our new probe had already started). Give it the same grace
-            // window the accessibility-retry path already gets.
-            if (up) Thread.sleep(2000)
-            logger.log("openAndroidAuto: starting AA session probe")
-            val probe = dev.caraalink.aa.AaSessionProbe(context)
-            probe.onInitialConnectionFailure = { error ->
-                val canRecover = dev.caraalink.settings.AppSettings.autoStartHeadUnitServer(context) &&
-                    dev.caraalink.accessibility.HeadUnitServerLauncher.isAccessibilityServiceEnabled(context)
-                if (canRecover && aaServerRecoveryRequested.compareAndSet(false, true)) {
-                    logger.log("AA startup handshake failed (${error.javaClass.simpleName}) -- requesting one state-aware server recovery")
-                    val main = android.os.Handler(android.os.Looper.getMainLooper())
-                    main.post { dev.caraalink.accessibility.HeadUnitServerLauncher.recover(context) }
-                    // Give accessibility automation time to read the menu,
-                    // perform at most one Stop/Start cycle, and let Gearhead
-                    // reopen its listener before the next protocol attempt.
-                    main.postDelayed({
-                        if (display.mode == CarDisplay.Mode.AA && dev.caraalink.aa.AaSessionProbe.active == null) {
-                            openAndroidAuto()
+                if (up) {
+                    val stoppedAt = lastAaProbeStoppedAtMs
+                    if (stoppedAt > 0L) {
+                        val elapsed = (SystemClock.elapsedRealtime() - stoppedAt).coerceAtLeast(0L)
+                        if (elapsed < AA_TEARDOWN_GRACE_WINDOW_MS) {
+                            val remaining = (AA_TEARDOWN_RESTART_DELAY_MS - elapsed).coerceAtLeast(0L)
+                            if (remaining > 0L) Thread.sleep(remaining)
                         }
-                    }, AA_SERVER_RECOVERY_RETRY_MS)
-                    true
-                } else false
+                    }
+                }
+                if (released) return@Thread
+                logger.log("openAndroidAuto: starting AA session probe")
+                val probe = AaSessionProbe(context)
+                probe.onStopped = {
+                    aaWatchdog.post {
+                        if (!released && !aaRestartPending && display.mode == CarDisplay.Mode.AA && activeAaProbe() == null) {
+                            logger.log("AA probe stopped -- returning to car home")
+                            exitToHome()
+                        }
+                    }
+                }
+                probe.onInitialConnectionFailure = { error ->
+                    val canRecover = !released &&
+                        AppSettings.autoStartHeadUnitServer(context) &&
+                        HeadUnitServerLauncher.isAccessibilityServiceEnabled(context)
+                    if (canRecover && aaServerRecoveryRequested.compareAndSet(false, true)) {
+                        logger.log("AA startup handshake failed (${error.javaClass.simpleName}) -- requesting one state-aware server recovery")
+                        aaRestartPending = true
+                        aaWatchdog.post {
+                            if (!released) HeadUnitServerLauncher.recover(context)
+                        }
+                        aaWatchdog.postDelayed({
+                            aaRestartPending = false
+                            if (mayAutoOpenAa() && activeAaProbe() == null) {
+                                openAndroidAuto()
+                            }
+                        }, AA_SERVER_RECOVERY_RETRY_MS)
+                        true
+                    } else false
+                }
+                if (videoSourceMode == VideoSourceMode.AA_PASSTHROUGH) {
+                    probe.attachRawVideoSink(::onAaPassthroughFrame)
+                }
+                ownedAaProbe = probe
+                probe.start()
+                aaRestartPending = false
+                if (released) {
+                    probe.stop()
+                    return@Thread
+                }
+                aaWatchdog.post {
+                    if (!released) showAaSurface()
+                }
+            } catch (_: InterruptedException) {
+                logger.log("openAndroidAuto: interrupted")
+            } finally {
+                openingAa = false
             }
-            probe.start()
-            openingAa = false
-            android.os.Handler(android.os.Looper.getMainLooper()).post { showAaSurface() }
-        }, "AA-server-check").start()
+        }, "AA-server-check").apply { isDaemon = true }.start()
     }
 
-    /**
-     * Auto-recovery for a frozen (not disconnected) AA session: the TCP
-     * socket can stay open with no data ever arriving again (head unit
-     * reboot on the AA side, a wedged gearhead service, etc.) without
-     * throwing anything AaSessionProbe's own reconnect logic would catch --
-     * that logic only fires on an actual socket/TLS error. This polls
-     * [AaSessionProbe.lastVideoFrameAt] and, if it's gone stale while the
-     * car is actually showing the AA screen, tears down and restarts the
-     * whole session instead of leaving a dead picture up indefinitely.
-     */
-    private val aaWatchdog = android.os.Handler(android.os.Looper.getMainLooper())
-    // Confirmed from a real log: when gearhead's own head-unit-server is
-    // wedged/recovering, a fixed 10s stall timeout fires faster than it can
-    // actually come back -- every restarted probe's FIRST attempt alone (TLS
-    // handshake against an unresponsive peer) was eating most of that 10s,
-    // so the watchdog kept killing and replacing the probe (always logging
-    // "attempt 1/8", never getting to attempt 2) every ~10-15s for 42
-    // straight seconds before one attempt happened to land. That's a worse,
-    // self-inflicted version of "have to restart head unit server" -- back
-    // off the stall threshold on each consecutive watchdog-triggered restart
-    // instead of hammering it at the same fixed interval forever.
+    private fun mayAutoOpenAa(): Boolean = !released && display.mode == CarDisplay.Mode.AA
     private var watchdogRestartStreak = 0
     private val aaWatchdogTick = object : Runnable {
         override fun run() {
-            val probe = dev.caraalink.aa.AaSessionProbe.active
+            if (released) return
+            val probe = activeAaProbe()
             if (display.mode == CarDisplay.Mode.AA) {
                 if (probe == null) {
-                    // The session ended on its own (e.g. the phone's AA app
-                    // sent a clean SHUTDOWN_REQUEST -- see AaSessionProbe)
-                    // rather than CarSession's own UI ever calling
-                    // AaSessionProbe.stop(). Without this the car was left
-                    // staring at AA's last frozen frame forever instead of
-                    // falling back to CarAALink's own home screen, the way a
-                    // real head unit returns to its launcher when AA exits.
-                    logger.log("AA watchdog: session ended on its own -- returning to car home")
-                    watchdogRestartStreak = 0
-                    display.showHome()
+                    if (!openingAa && !aaRestartPending) {
+                        logger.log("AA watchdog: session ended on its own -- returning to car home")
+                        watchdogRestartStreak = 0
+                        exitToHome()
+                    }
                 } else {
-                    val staleMs = System.currentTimeMillis() - probe.lastVideoFrameAt
-                    if (probe.hasReceivedVideo && !probe.isConnectionActive) {
-                        // AaSessionProbe owns reconnects after EOF/reset and
-                        // deliberately backs off between attempts. Do not
-                        // mistake that quiet backoff window for a frozen,
-                        // still-connected video stream and cancel the retry.
-                        aaWatchdog.postDelayed(this, AA_WATCHDOG_CHECK_MS)
-                        return
-                    }
-                    if (!probe.hasReceivedVideo) {
-                        val startupMs = staleMs
-                        if (startupMs > AA_WATCHDOG_STARTUP_MS) {
-                            logger.log("AA watchdog: no video after ${startupMs}ms startup grace -- restarting session")
-                            dev.caraalink.diagnostics.PerfStats.aaReconnects++
-                            watchdogRestartStreak++
-                            probe.stop()
-                            aaWatchdog.postDelayed({ openAndroidAuto() }, AA_TEARDOWN_RESTART_DELAY_MS)
-                        }
-                        aaWatchdog.postDelayed(this, AA_WATCHDOG_CHECK_MS)
-                        return
-                    }
+                    val staleMs = (SystemClock.elapsedRealtime() - probe.lastVideoFrameAt).coerceAtLeast(0L)
                     val stallThreshold = (AA_WATCHDOG_STALL_MS * (1 shl watchdogRestartStreak.coerceAtMost(3)))
                         .coerceAtMost(AA_WATCHDOG_STALL_MAX_MS)
-                    if (staleMs > stallThreshold) {
-                        logger.log("AA watchdog: no video frame in ${staleMs}ms (threshold ${stallThreshold}ms, " +
-                            "streak $watchdogRestartStreak) -- restarting session")
-                        dev.caraalink.diagnostics.PerfStats.aaReconnects++
-                        watchdogRestartStreak++
-                        probe.stop()
-                        aaWatchdog.postDelayed({ openAndroidAuto() }, AA_TEARDOWN_RESTART_DELAY_MS)
-                    } else if (staleMs < AA_WATCHDOG_CHECK_MS) {
-                        // A frame actually arrived since the last tick -- the
-                        // session is genuinely healthy again, not just early
-                        // in its grace window. Reset the backoff.
+                    val staticPassthrough = videoSourceMode == VideoSourceMode.AA_PASSTHROUGH &&
+                        probe.isConnectionActive && probe.hasReceivedVideo
+                    val shouldRestart = if (staticPassthrough) {
+                        false
+                    } else {
+                        AaWatchdogPolicy.shouldRestart(
+                            hasReceivedVideo = probe.hasReceivedVideo,
+                            isConnectionActive = probe.isConnectionActive,
+                            videoFocusMode = probe.videoFocusMode,
+                            staleMs = staleMs,
+                            startupThresholdMs = AA_WATCHDOG_STARTUP_MS,
+                            stallThresholdMs = stallThreshold,
+                        )
+                    }
+                    if (staticPassthrough) {
                         watchdogRestartStreak = 0
+                        aaServerRecoveryRequested.set(false)
+                    } else if (shouldRestart) {
+                        logger.log(
+                            if (probe.hasReceivedVideo) {
+                                "AA watchdog: no video frame in ${staleMs}ms (threshold ${stallThreshold}ms, " +
+                                    "streak $watchdogRestartStreak) -- restarting session"
+                            } else {
+                                "AA watchdog: no video after ${staleMs}ms startup grace -- restarting session"
+                            },
+                        )
+                        PerfStats.aaReconnects++
+                        watchdogRestartStreak++
+                        aaRestartPending = true
+                        stopActiveAaProbe()
+                        aaWatchdog.postDelayed({
+                            aaRestartPending = false
+                            if (mayAutoOpenAa()) openAndroidAuto()
+                        }, AA_TEARDOWN_RESTART_DELAY_MS)
+                    } else if (probe.isConnectionActive && probe.hasReceivedVideo && staleMs < AA_WATCHDOG_CHECK_MS) {
+                        watchdogRestartStreak = 0
+                        aaServerRecoveryRequested.set(false)
                     }
                 }
+            } else {
+                aaRestartPending = false
             }
             aaWatchdog.postDelayed(this, AA_WATCHDOG_CHECK_MS)
         }
     }
 
     private fun showAaSurface() {
+        showAaSurface(allowPassthrough = true)
+    }
+
+    private fun showAaSurface(allowPassthrough: Boolean) {
         aaWatchdog.removeCallbacks(aaWatchdogTick)
         aaWatchdog.postDelayed(aaWatchdogTick, AA_WATCHDOG_CHECK_MS)
-        // No mid-session resolution/DPI renegotiation exists in AA (confirmed,
-        // see roadmap.md) -- the only way to apply a changed video setting is
-        // a full reconnect, so arm the bus SettingsActivity signals through.
-        dev.caraalink.aa.AaReconnectBus.onVideoSettingsChanged = {
+        val reconnectCb: () -> Unit = {
             logger.log("AA video settings changed -- reconnecting session")
-            dev.caraalink.aa.AaSessionProbe.active?.stop()
-            // Confirmed from a real log: reconnecting immediately after
-            // stop() got a healthy TCP connect but then silence -- no
-            // VERSION_RESPONSE ever, watchdog restarting every 10s with the
-            // same result, needing a full app/server restart to recover.
-            // This is a *warm* restart (gearhead had a live session we just
-            // yanked away), not the cold-start "service not up yet" case --
-            // it likely needs a moment to actually tear down the old
-            // session before it's ready to service a new one. A brief
-            // grace period before reconnecting, same idea as the existing
-            // accessibility-auto-start delay, gives it that room instead of
-            // racing it.
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ openAndroidAuto() }, 1500)
+            aaWatchdog.removeCallbacks(aaWatchdogTick)
+            aaWatchdog.removeCallbacks(coldStartFallbackRunnable)
+            aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
+            aaRestartPending = true
+            stopActiveAaProbe()
+            aaWatchdog.postDelayed({
+                aaRestartPending = false
+                if (mayAutoOpenAa()) openAndroidAuto()
+            }, AA_TEARDOWN_RESTART_DELAY_MS)
         }
-        val config = dev.caraalink.aa.AaServiceDiscovery.configFromSettings(context)
-        val fillMode = dev.caraalink.settings.AppSettings.aaFillMode(context)
+        ownedReconnectCallback = reconnectCb
+        AaReconnectBus.onVideoSettingsChanged = reconnectCb
+
+        val myProbe = activeAaProbe()
+        val aaConfig = myProbe?.negotiatedConfig ?: AaServiceDiscovery.configFromSettings(context)
+        val fillMode = AppSettings.aaFillMode(context)
+        val transparent = AppSettings.aaTransparentMode(context)
+        configureTouchRouter(config, aaConfig)
         logger.log(
-            "AA config: resolution=${config.resolution.width}x${config.resolution.height} " +
-                "fps=${config.frameRate} density=${config.density} " +
-                "widthMargin=${config.widthMargin} heightMargin=${config.heightMargin} " +
-                "autoCrop=${dev.caraalink.settings.AppSettings.aaAutoCrop(context)} fillMode=$fillMode " +
-                "carScreen=${dev.caraalink.link.CarScreenInfo.width}x${dev.caraalink.link.CarScreenInfo.height}",
+            "AA config: resolution=${aaConfig.resolution.width}x${aaConfig.resolution.height} " +
+                "fps=${aaConfig.frameRate} density=${aaConfig.density} " +
+                "widthMargin=${aaConfig.widthMargin} heightMargin=${aaConfig.heightMargin} " +
+                "autoCrop=${AppSettings.aaAutoCrop(context)} fillMode=$fillMode " +
+                "transparent=$transparent passthrough=${isPassthroughEligible(config)} " +
+                "carScreen=${CarScreenInfo.width}x${CarScreenInfo.height}",
         )
-        // My first attempt at this fix (guarding on AaSessionProbe.active ===
-        // myProbe) was wrong -- confirmed wrong by a real log, a fresh probe
-        // still died ~2ms after starting, every single restart. The actual
-        // mechanism: ANY restart (watchdog, settings change) dismisses the
-        // OLD AaCarPresentation as part of building a new one, even though
-        // we're staying in AA mode the whole time. That old presentation's
-        // surfaceDestroyed teardown is indistinguishable from "user left AA
-        // for Home/Mirror" by probe identity alone -- active already points
-        // at the brand-new probe by the time it fires, so the old guard was
-        // always true. The real signal for "did the user actually leave AA"
-        // is display.mode: showHome()/showMirror() set it away from AA
-        // *before* dismissing this presentation, while an in-place restart
-        // sets it to AA first and only then dismisses -- so checking it here
-        // tells the two cases apart correctly.
-        val myProbe = dev.caraalink.aa.AaSessionProbe.active
+
+        if (allowPassthrough && isPassthroughEligible(config)) {
+            synchronized(lifecycleLock) {
+                if (released) return
+                enterPassthroughLocked()
+            }
+            myProbe?.attachRawVideoSink(::onAaPassthroughFrame)
+            if (myProbe?.hasReceivedVideo != true) {
+                aaWatchdog.removeCallbacks(coldStartFallbackRunnable)
+                aaWatchdog.postDelayed(coldStartFallbackRunnable, PASSTHROUGH_COLD_START_FALLBACK_MS)
+            }
+            return
+        }
+
+        // ENCODER mode for AA: make sure encoder & virtual display are active
+        synchronized(lifecycleLock) {
+            if (released) return
+            if (encoder == null && config != null) {
+                startEncoderLocked(config!!, showDisplayImmediately = false)
+            }
+            videoSourceMode = VideoSourceMode.ENCODER
+            PerfStats.activeVideoMode = videoSourceMode.name
+        }
+
+        var presentationDecoder: AaVideoDecoder? = null
         display.showAa(
-            videoWidth = config.resolution.width,
-            videoHeight = config.resolution.height,
-            widthMargin = config.widthMargin,
-            heightMargin = config.heightMargin,
+            videoWidth = aaConfig.resolution.width,
+            videoHeight = aaConfig.resolution.height,
+            widthMargin = aaConfig.widthMargin,
+            heightMargin = aaConfig.heightMargin,
+            transparentMode = transparent,
             onSurface = { surface ->
                 if (surface != null) {
-                    val dec = dev.caraalink.aa.AaVideoDecoder(config.resolution.width, config.resolution.height)
-                    dec.start(surface)
+                    presentationDecoder?.stop()
+                    aaDecoder?.stop()
+                    val dec = AaVideoDecoder(
+                        aaConfig.resolution.width,
+                        aaConfig.resolution.height,
+                    ) { err ->
+                        logger.log("AA video decoder error (${err.message}); recreating decoder")
+                        aaWatchdog.post {
+                            if (!released && surface.isValid && aaDecoder === presentationDecoder) {
+                                val current = aaDecoder
+                                if (current != null && runCatching { current.start(surface) }.isSuccess) {
+                                    myProbe?.attachVideoSink { ts, nal -> current.feed(ts, nal) }
+                                }
+                            }
+                        }
+                    }
+                    val started = runCatching { dec.start(surface) }
+                        .onFailure { logger.log("AA video decoder start failed: $it") }
+                        .isSuccess
+                    if (!started) {
+                        dec.stop()
+                        return@showAa
+                    }
+                    presentationDecoder = dec
                     aaDecoder = dec
-                    myProbe?.attachVideoSink { ts, nal -> aaDecoder?.feed(ts, nal) }
+                    myProbe?.attachVideoSink { ts, nal -> dec.feed(ts, nal) }
                 } else {
-                    // Leaving the AA tile (Home/Mirror picked instead) used to
-                    // just detach the video sink, leaving AaSessionProbe's TLS
-                    // connection to the phone's own head-unit-server mode
-                    // sitting open in the background indefinitely. Actually
-                    // end the session so the phone disconnects for real --
-                    // but only when we really left AA mode, not when this is
-                    // just the previous presentation's own teardown mid-restart.
-                    if (display.mode != dev.caraalink.video.CarDisplay.Mode.AA &&
-                        dev.caraalink.aa.AaSessionProbe.active === myProbe
+                    if (display.mode != CarDisplay.Mode.AA &&
+                        activeAaProbe() === myProbe &&
+                        videoSourceMode == VideoSourceMode.ENCODER
                     ) {
                         myProbe?.stop()
                     }
-                    aaDecoder?.stop()
-                    aaDecoder = null
+                    val localDec = presentationDecoder
+                    presentationDecoder = null
+                    localDec?.stop()
+                    if (localDec != null && aaDecoder === localDec) {
+                        aaDecoder = null
+                        if (activeAaProbe() === myProbe && videoSourceMode == VideoSourceMode.ENCODER) {
+                            myProbe?.videoSink = null
+                        }
+                    }
                 }
             },
             onTouch = { pointers, actionIndex, action ->
-                dev.caraalink.aa.AaSessionProbe.active?.sendTouch(pointers, actionIndex, action)
+                activeAaProbe()?.sendTouch(pointers, actionIndex, action)
             },
         )
     }
 
+    /** Caller holds [lifecycleLock]. Releases encoder/display and enters Direct H.264 Passthrough. */
+    private fun enterPassthroughLocked() {
+        val wasEncoder = videoSourceMode != VideoSourceMode.AA_PASSTHROUGH || encoder != null
+        videoSourceMode = VideoSourceMode.AA_PASSTHROUGH
+        PerfStats.activeVideoMode = videoSourceMode.name
+        if (wasEncoder) {
+            bitrateAdapt.removeCallbacks(bitrateAdaptTick)
+            watchdog.removeCallbacks(starvationRunnable)
+            aaDecoder?.stop()
+            aaDecoder = null
+            releaseEncoder()
+            display.setAaPassthroughMode()
+            resetFrameStateLocked()
+            logger.log("Switched to Direct H.264 Passthrough mode")
+        } else {
+            display.setAaPassthroughMode()
+        }
+    }
+
+    private fun switchToEncoderMode(keepProbe: Boolean, showHome: Boolean) {
+        val currentCfg: CaptureConfig?
+        val willShowHome = showHome || !keepProbe || activeAaProbe() == null
+        synchronized(lifecycleLock) {
+            if (released) return
+            aaWatchdog.removeCallbacks(coldStartFallbackRunnable)
+            aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
+            videoSourceMode = VideoSourceMode.ENCODER
+            PerfStats.activeVideoMode = videoSourceMode.name
+            if (!keepProbe) {
+                stopActiveAaProbe()
+            } else {
+                activeAaProbe()?.detachVideoSinks()
+            }
+            currentCfg = this.config
+            if (currentCfg != null) {
+                startEncoderLocked(currentCfg, showDisplayImmediately = willShowHome)
+            }
+        }
+        if (willShowHome) {
+            display.showHome()
+            display.setStatus(context.getString(R.string.car_connected))
+        } else {
+            showAaSurface(allowPassthrough = false)
+        }
+    }
+
+    private fun releaseEncoder() {
+        encoderGeneration++
+        encoder?.release()
+        encoder = null
+    }
+
+    /** Caller holds [lifecycleLock]. Rebuilds [CarVideoEncoder] and attaches [display]. */
+    private fun startEncoderLocked(cfg: CaptureConfig, showDisplayImmediately: Boolean = true): Boolean {
+        val fps = if (cfg.wantFps > 0) cfg.wantFps.coerceAtMost(PULL_MODE_FPS) else PULL_MODE_FPS
+        val settingsBitrate = AppSettings.videoBitrateKbps(context) * 1000
+        val bitRate = HeadUnitVideoGuard.safeEncoderBitrate(cfg.bitRate, settingsBitrate)
+
+        bitrateAdapt.removeCallbacks(bitrateAdaptTick)
+        releaseEncoder()
+        val generation = ++encoderGeneration
+        this.config = cfg
+        lastBitRate = bitRate
+        val (sent, repeats) = resetFrameStateLocked()
+        val enc: VideoEncoder = CarVideoEncoder(
+            cfg.encodeWidth,
+            cfg.encodeHeight,
+            fps,
+            bitRate,
+            { data, isConfig, isKey -> onEncodedFrame(generation, data, isConfig, isKey) },
+        ) { err ->
+            if (generation == encoderGeneration && !released) {
+                logger.log("CarVideoEncoder error (${err.message}); rebuilding encoder")
+                aaWatchdog.post {
+                    val cur = this.config ?: return@post
+                    synchronized(lifecycleLock) {
+                        if (generation == encoderGeneration && !released && videoSourceMode == VideoSourceMode.ENCODER) {
+                            lastBitRate = -1
+                            startEncoderLocked(cur)
+                        }
+                    }
+                }
+            }
+        }
+        encoder = enc
+        bitrateController = AdaptiveBitrateController(bitRate, sent, repeats)
+        try {
+            enc.start()
+        } catch (e: Exception) {
+            releaseEncoder()
+            lastBitRate = -1
+            bitrateController = null
+            logger.log("encoder start failed: $e")
+            return false
+        }
+        bitrateAdapt.postDelayed(bitrateAdaptTick, BITRATE_ADAPT_INTERVAL_MS)
+        display.attach(enc.inputSurface, cfg.encodeWidth, cfg.encodeHeight, showImmediately = showDisplayImmediately)
+        display.setStatus(context.getString(R.string.car_connected))
+        return true
+    }
+
+    private fun resetFrameStateLocked(): Pair<Long, Long> = synchronized(frameLock) {
+        codecConfig = null
+        configSent = false
+        waitingForKey = true
+        lastSentFrame = null
+        lastKeyFrame = null
+        lastStarvationRepeat = null
+        discardingUntilKeyframe = false
+        pullQueue.clear()
+        framesSent to repeatsSent
+    }
+
     @Volatile private var mirrorWanted = false
+    @Volatile private var projectionRequestInFlight = false
 
     private fun openMirror() {
         if (display.showMirror()) return
+        if (projectionRequestInFlight) return
+        projectionRequestInFlight = true
         mirrorWanted = true
         askForCapture()
     }
 
     private fun askForCapture() {
-        display.setStatus("Tap \"Start now\" on your phone to allow screen mirroring")
+        display.setStatus(context.getString(R.string.car_allow_mirroring))
         phone.requestScreenCapture()
     }
 
     private fun showSettings() {
         val c = config
         display.setStatus(
-            if (c == null) "No video config yet"
-            else "Car ${c.width}x${c.height}, ${if (c.wantFps == 0) "on demand" else "${c.wantFps} fps"}, " +
-                "H.264 ${(if (c.bitRate > 0) c.bitRate else DEFAULT_BITRATE) / 1000} kbps, frames sent $framesSent"
+            if (c == null) context.getString(R.string.car_no_video_config)
+            else context.getString(
+                R.string.car_video_config,
+                c.width,
+                c.height,
+                if (c.wantFps == 0) context.getString(R.string.car_on_demand) else "${c.wantFps} fps",
+                (if (c.bitRate > 0) c.bitRate else DEFAULT_BITRATE) / 1000,
+                framesSent,
+            )
         )
     }
 
     // --- MirrorHost ---
 
-    override fun onCaptureConfig(config: CaptureConfig) {
-        val previous = this.config
-        this.config = config
-        CarScreenInfo.update(config.width, config.height)
-        // Measured from a real log (2026-11-06): in pull mode the car issues
-        // "frame request" calls at ~75-79/s, but this was hardcoded to a
-        // 30fps encode target -- requests=9899, sent=9899, encoded=4373 over
-        // the same ~134s session, meaning well over half of every frame
-        // actually sent to the car was a starvation-fallback *repeat* of
-        // already-sent data, not fresh content. That's the measured
-        // mechanism behind "TV lag / repeats motion": the car is pulling far
-        // faster than we were producing anything new to give it. Raising the
-        // pull-mode target toward the car's own observed pull cadence so
-        // more pulls get genuinely fresh frames instead of a stale resend.
-        val fps = if (config.wantFps > 0) config.wantFps else 60
-        // Settings > Video > bitrate used to be decorative -- nothing ever
-        // read it, the encoder always used either the car's own requested
-        // bitrate or DEFAULT_BITRATE. Now it's a floor: the car's request
-        // (it may know its own decode limits) is still respected if it's
-        // already asking for more than the setting.
-        val settingsBitrate = dev.caraalink.settings.AppSettings.videoBitrateKbps(context) * 1000
-        val carBitrate = if (config.bitRate > 0) config.bitRate else DEFAULT_BITRATE
-        val bitRate = maxOf(carBitrate, settingsBitrate)
-        // The dongle re-sends this CONFIG_CAPTURE control message on its own
-        // periodically -- not just on an actual resolution/orientation change
-        // -- confirmed from a real log: it showed up twice (~9s apart) during
-        // a single unbroken AA session with nothing touched on either end.
-        // Tearing down and reallocating the encoder/display on every one of
-        // those stomped the surface AA's own video was actively streaming
-        // into (BufferQueue abandoned, frames dropped), which is the visible
-        // glitch/artifacting the owner reported -- and happened right before
-        // that AA session died outright. Skip the rebuild when nothing the
-        // encoder actually cares about changed.
-        if (encoder != null && previous == config && bitRate == lastBitRate) {
-            logger.log("CONFIG_CAPTURE repeated with no change -- not rebuilding encoder")
-            return
+    override fun onCaptureConfig(config: CaptureConfig): Unit {
+        var shouldOpenAaAfter = false
+        var shouldSwitchToEncoderKeepingProbe = false
+
+        synchronized(lifecycleLock) {
+            if (released) return
+            val previous = this.config
+            CarScreenInfo.update(config.width, config.height)
+            PerfStats.activeCarResolution = "${config.width}x${config.height}"
+            val aaConfig = AaServiceDiscovery.configFromSettings(context)
+            val passthroughEligible = isPassthroughEligible(config)
+
+            // Case 1: Already in Direct H.264 Passthrough (mid-session CONFIG_CAPTURE change, e.g. climate bar)
+            if (videoSourceMode == VideoSourceMode.AA_PASSTHROUGH) {
+                this.config = config
+                val liveAaConfig = activeAaProbe()?.negotiatedConfig ?: aaConfig
+                configureTouchRouter(config, liveAaConfig)
+                if (passthroughEligible) {
+                    logger.log("CONFIG_CAPTURE in AA_PASSTHROUGH remains eligible (${config.encodeWidth}x${config.encodeHeight})")
+                    return
+                }
+                logger.log("CONFIG_CAPTURE changed to ${config.encodeWidth}x${config.encodeHeight} (ineligible for passthrough) -> switching to ENCODER keeping live AA")
+                shouldSwitchToEncoderKeepingProbe = true
+            } else {
+                // Case 2: Cold plug-in straight into AA_PASSTHROUGH
+                val canReachServer = AppSettings.autoStartHeadUnitServer(context) || isListening(5277)
+                if (!autoLaunchedAa && AppSettings.aaAutoLaunch(context) && passthroughEligible && canReachServer) {
+                    this.config = config
+                    autoLaunchedAa = true
+                    configureTouchRouter(config, aaConfig)
+                    enterPassthroughLocked()
+                    aaWatchdog.removeCallbacks(coldStartFallbackRunnable)
+                    aaWatchdog.postDelayed(coldStartFallbackRunnable, PASSTHROUGH_COLD_START_FALLBACK_MS)
+                    shouldOpenAaAfter = true
+                } else {
+                    // Case 3: Standard ENCODER mode
+                    val settingsBitrate = AppSettings.videoBitrateKbps(context) * 1000
+                    val bitRate = HeadUnitVideoGuard.safeEncoderBitrate(config.bitRate, settingsBitrate)
+                    if (encoder != null && previous == config && bitRate == lastBitRate) {
+                        logger.log("CONFIG_CAPTURE repeated with no change -- not rebuilding encoder")
+                        return
+                    }
+                    if (!startEncoderLocked(config)) return
+                    if (!autoLaunchedAa && AppSettings.aaAutoLaunch(context)) {
+                        autoLaunchedAa = true
+                        shouldOpenAaAfter = true
+                    }
+                }
+            }
         }
-        lastBitRate = bitRate
-        encoder?.release()
-        val enc: VideoEncoder = CarVideoEncoder(config.encodeWidth, config.encodeHeight, fps, bitRate, ::onEncodedFrame)
-        try {
-            enc.start()
-        } catch (e: Exception) {
-            logger.log("encoder start failed: $e")
-            return
-        }
-        synchronized(frameLock) {
-            codecConfig = null
-            configSent = false
-            pullQueue.clear()
-        }
-        encoder = enc
-        display.attach(enc.inputSurface, config.encodeWidth, config.encodeHeight)
-        display.setStatus("Connected")
-        // Settings > Android Auto > "Jump straight to Android Auto" had a
-        // getter (AppSettings.aaAutoLaunch) but nothing ever called it --
-        // confirmed live, the toggle did nothing. This is the first point in
-        // a session where the car display actually exists to switch away
-        // from; only do it once per session (display.attach() re-runs this
-        // on every real CONFIG_CAPTURE, not just the first).
-        if (!autoLaunchedAa && dev.caraalink.settings.AppSettings.aaAutoLaunch(context)) {
-            autoLaunchedAa = true
+
+        if (shouldSwitchToEncoderKeepingProbe) {
+            switchToEncoderMode(keepProbe = true, showHome = false)
+        } else if (shouldOpenAaAfter) {
             openAndroidAuto()
         }
     }
@@ -519,48 +903,89 @@ class CarSession(
 
     override fun onStartVideo(): Boolean {
         encoder?.requestKeyFrame()
-        return encoder != null
+        return encoder != null || videoSourceMode == VideoSourceMode.AA_PASSTHROUGH
     }
 
     override fun onTouch(action: Int, x: Int, y: Int) {
+        onTouch(action, x, y, slot = 0)
+    }
+
+    override fun onTouch(action: Int, x: Int, y: Int, slot: Int) {
+        if (display.mode == CarDisplay.Mode.AA) {
+            aaTouchRouter.onTouch(action, x, y, slot)
+            return
+        }
         val c = config ?: return
         val enc = encoder ?: return
-        // Car coordinates are in its own screen size; the encoder may be a few pixels smaller.
         val fx = x * enc.width.toFloat() / c.width
         val fy = y * enc.height.toFloat() / c.height
         display.touch(action, fx, fy)
     }
 
     override fun onKey(key: Int) {
+        if (display.mode == CarDisplay.Mode.AA) {
+            val probe = activeAaProbe()
+            if (probe == null) {
+                if (key == MirrorControlChannel.KEY_BACK || key == MirrorControlChannel.KEY_HOME) {
+                    logger.log("car key $key in AA mode with no live probe -> returning to home")
+                    exitToHome()
+                }
+                return
+            }
+            when (key) {
+                MirrorControlChannel.KEY_BACK -> {
+                    logger.log("car key BACK ($key) -> AA KEYCODE_BACK")
+                    probe.sendKeyEvent(KeyEvent.KEYCODE_BACK)
+                }
+                MirrorControlChannel.KEY_HOME -> {
+                    logger.log("car key HOME ($key) -> AA KEYCODE_HOME")
+                    probe.sendKeyEvent(KeyEvent.KEYCODE_HOME)
+                }
+                else -> logger.log("car key $key (unmapped in AA mode)")
+            }
+            return
+        }
         logger.log("car key $key")
         if (key == MirrorControlChannel.KEY_HOME || key == MirrorControlChannel.KEY_BACK) {
             display.showHome()
-            display.setStatus("Connected")
+            display.setStatus(context.getString(R.string.car_connected))
         }
     }
 
     override fun onDataStreamOpen(stream: MirrorStream) {
-        synchronized(frameLock) {
-            dataStream = stream
-            configSent = false
-            waitingForKey = true
-            pendingRequests = 0
-            pullQueue.clear()
-            // Don't let a starvation fallback hand a brand-new stream a
-            // frame left over from the previous one. lastKeyFrame was never
-            // cleared here before -- confirmed real (ChatGPT repo-grounded
-            // review, 2026-11-04): on a fresh reopen lastSentFrame is null,
-            // so the fallback fell through to a *stale* lastKeyFrame from
-            // the prior stream, the one case waitingForKey exists to
-            // prevent on the normal (non-starvation) send path.
-            lastSentFrame = null
-            lastKeyFrame = null
-            lastStarvationRepeat = null
-            discardingUntilKeyframe = false
+        val armRuleB: Boolean
+        val replayColdStart: Boolean
+        val probe: AaSessionProbe?
+        synchronized(lifecycleLock) {
+            if (released || stream.closed) return
+            probe = activeAaProbe()
+            synchronized(frameLock) {
+                if (released || stream.closed) return
+                dataStream = stream
+                configSent = false
+                waitingForKey = true
+                pendingRequests = 0
+                pullQueue.clear()
+                lastSentFrame = null
+                lastKeyFrame = null
+                lastStarvationRepeat = null
+                discardingUntilKeyframe = false
+                val passthroughHasVideo = videoSourceMode == VideoSourceMode.AA_PASSTHROUGH && probe?.hasReceivedVideo == true
+                replayColdStart = passthroughHasVideo && framesSent == 0L
+                armRuleB = passthroughHasVideo && framesSent > 0L
+            }
         }
-        logger.log("data stream open; encoded so far=$framesEncoded, requesting keyframe")
+        if (released || stream.closed) return
+        logger.log("data stream open (mode=$videoSourceMode, coldReplay=$replayColdStart, ruleB=$armRuleB); encoded so far=$framesEncoded")
         ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.STREAMING) }
-        encoder?.requestKeyFrame()
+        if (videoSourceMode == VideoSourceMode.ENCODER) {
+            encoder?.requestKeyFrame()
+        } else if (replayColdStart) {
+            probe?.replayCachedRawVideoTo(::onAaPassthroughFrame)
+        } else if (armRuleB) {
+            aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
+            aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
+        }
     }
 
     override fun onDataStreamClosed(stream: MirrorStream) {
@@ -569,169 +994,257 @@ class CarSession(
     }
 
     override fun onFrameRequested(stream: MirrorStream) {
-        frameRequests++
-        if (frameRequests <= 3 || frameRequests % 100 == 0L) logger.log("frame request #$frameRequests (queued=${pullQueue.size})")
+        val logCount: Long
+        val queuedNow: Int
         synchronized(frameLock) {
-            // CarbitLink blocks until the encoder has a frame instead of answering
-            // "none", so hold the request and answer when the next frame lands.
+            frameRequests++
+            logCount = frameRequests
+            queuedNow = pullQueue.size
             val next = pullQueue.poll()
             if (next == null) {
+                if (pendingRequests == 0) {
+                    oldestPendingAtMs = SystemClock.elapsedRealtime()
+                    watchdog.removeCallbacks(starvationRunnable)
+                    // Rule A: never inject stale IDRs during static-screen silence in AA_PASSTHROUGH.
+                    if (videoSourceMode == VideoSourceMode.ENCODER) {
+                        watchdog.postDelayed(starvationRunnable, ENCODER_STALL_MS)
+                    }
+                }
                 pendingRequests++
-                // Was unconditional here -- confirmed real (ChatGPT
-                // repo-grounded review, 2026-11-04): with the car pulling at
-                // ~79 req/s and the queue usually empty, this fired a sync-
-                // frame request on nearly every single request, forcing
-                // constant IDRs (much bigger than P-frames) instead of
-                // letting the encoder's normal GOP structure run -- wasted
-                // bandwidth that could've gone to actual picture quality.
-                maybeRequestKeyFrame()
-                scheduleStarvationCheck(stream)
-                return
+                return@synchronized
             }
-            sendFrameLocked(stream, next)
+            if (!sendFrameLocked(stream, next)) {
+                if (videoSourceMode == VideoSourceMode.AA_PASSTHROUGH) {
+                    aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
+                    aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
+                } else {
+                    encoder?.requestKeyFrame()
+                }
+            }
+            Unit
         }
+        if (logCount <= 3 || logCount % 100 == 0L) logger.log("frame request #$logCount (queued=$queuedNow)")
     }
 
     private var lastKeyFrameRequestMs = 0L
 
-    /** Caller holds [frameLock]. Rate-limited so starvation/empty-pull don't force an IDR on nearly every frame request. */
+    /** Caller holds [frameLock]. Rate-limited so genuine stalls nudge an IDR without flooding GOPs. */
     private fun maybeRequestKeyFrame() {
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
         if (now - lastKeyFrameRequestMs < 500) return
         lastKeyFrameRequestMs = now
         encoder?.requestKeyFrame()
     }
 
-    private val watchdog = android.os.Handler(android.os.Looper.getMainLooper())
+    private val watchdog = Handler(Looper.getMainLooper())
 
-    /**
-     * If the encoder stays silent, answer with the freshest frame already
-     * sent so the car never times out -- but never before this stream's own
-     * first real keyframe has actually arrived ([waitingForKey]); until then
-     * the pending request just stays pending rather than risk handing the
-     * decoder a frame from before this stream existed. Caller holds no lock
-     * on entry; the watchdog callback below takes [frameLock] itself.
-     */
-    private fun scheduleStarvationCheck(stream: MirrorStream) {
-        watchdog.postDelayed({
-            // The encoder missing its window repeatedly is a sign it's
-            // genuinely behind, not a one-off -- nudge it toward a fresh IDR
-            // instead of only ever resending old data (chatgpt-status.md
-            // "Not yet confirmed" lead from the OpenCFLink comparison).
+    private val starvationRunnable = object : Runnable {
+        override fun run() {
+            if (released || videoSourceMode != VideoSourceMode.ENCODER) return
             synchronized(frameLock) {
-                // Never fall back to any cached frame while still waiting for
-                // this stream's own first real keyframe -- lastKeyFrame is
-                // now cleared on reopen, so this is the empty-stream case,
-                // not a stale one; sending nothing and letting the request
-                // stay pending is correct here, the car already blocks.
-                if (waitingForKey) return@synchronized
+                if (pendingRequests <= 0) return
+                if (waitingForKey) {
+                    maybeRequestKeyFrame()
+                    watchdog.postDelayed(this, ENCODER_STALL_MS)
+                    return
+                }
+                val stream = dataStream ?: return
+                val elapsed = SystemClock.elapsedRealtime() - oldestPendingAtMs
+                if (elapsed < ENCODER_STALL_MS) {
+                    watchdog.postDelayed(this, ENCODER_STALL_MS - elapsed)
+                    return
+                }
                 maybeRequestKeyFrame()
-                val repeat = lastSentFrame ?: lastKeyFrame
-                if (pendingRequests > 0 && dataStream === stream && repeat != null && repeat !== lastStarvationRepeat) {
+                val repeat = lastKeyFrame
+                if (repeat != null && repeat !== lastStarvationRepeat) {
                     pendingRequests--
+                    if (pendingRequests > 0) {
+                        oldestPendingAtMs = SystemClock.elapsedRealtime()
+                        watchdog.postDelayed(this, ENCODER_STALL_MS)
+                    }
                     sendFrameLocked(stream, repeat)
                     lastStarvationRepeat = repeat
+                    discardingUntilKeyframe = true
+                    repeatsSent++
                 }
             }
-        }, ENCODER_STALL_MS)
+        }
     }
 
     /** Caller holds [frameLock]. Codec config always precedes the first frame. */
-    private fun sendFrameLocked(stream: MirrorStream, frame: ByteArray) {
-        // A real/newly selected frame makes one subsequent starvation replay
-        // eligible; encoding alone does not if pull mode hasn't delivered it.
+    private fun sendFrameLocked(stream: MirrorStream, frame: ByteArray): Boolean {
+        if (pendingRequests == 0) {
+            watchdog.removeCallbacks(starvationRunnable)
+        }
         lastStarvationRepeat = null
         val cfg = codecConfig
-        if (!configSent && cfg != null) {
-            stream.write(MirrorDataChannel.frame(cfg) + MirrorDataChannel.frame(frame))
-            configSent = true
+        val includeConfig = !configSent && cfg != null
+        val packet = if (includeConfig) {
+            MirrorDataChannel.frame(cfg!!) + MirrorDataChannel.frame(frame)
         } else {
-            stream.write(MirrorDataChannel.frame(frame))
+            MirrorDataChannel.frame(frame)
         }
+        if (!stream.write(packet)) {
+            PerfStats.mirrorFramesDropped++
+            configSent = false
+            waitingForKey = true
+            discardingUntilKeyframe = true
+            lastSentFrame = null
+            lastKeyFrame = null
+            lastStarvationRepeat = null
+            pullQueue.clear()
+            logger.log("USB stream rejected video packet (${packet.size}B); waiting for a fresh IDR")
+            return false
+        }
+        if (includeConfig) configSent = true
         lastSentFrame = frame
         framesSent++
         if (framesSent <= 3 || framesSent % 300 == 0L) logger.log("frame sent #$framesSent (${frame.size} bytes)")
+        return true
     }
 
-    // Set whenever a non-key frame gets dropped instead of forwarded (queue/
-    // backlog overflow). MediaCodec's internal reference chain still treats
-    // that dropped frame as the previous picture, so every later P-frame we
-    // *do* forward implicitly depends on a picture the car's decoder never
-    // received -- that mismatch is corrupted macroblocks ("TV glitches")
-    // until the next IDR. Confirmed real (real-headunit evidence review,
-    // 2026-11-06): the old code only re-checked queue fullness on the next
-    // frame, so as soon as the car drained one slot below MAX_PULL_QUEUE a
-    // fresh non-key frame got enqueued again even though no keyframe had
-    // landed yet, re-introducing the same corruption. This flag keeps
-    // dropping every non-key frame until an actual keyframe arrives,
-    // regardless of queue occupancy in between.
     private var discardingUntilKeyframe = false
 
-    private fun onEncodedFrame(data: ByteArray, isConfig: Boolean, isKey: Boolean) {
-        framesEncoded++
-        if (!isConfig) dev.caraalink.diagnostics.PerfStats.recordMirrorFrame(data.size)
-        if (framesEncoded <= 2) logger.log("encoder output #$framesEncoded config=$isConfig key=$isKey ${data.size} bytes")
-        val pull = (config?.wantFps ?: 0) == 0
+    private fun onEncodedFrame(generation: Long, data: ByteArray, isConfig: Boolean, isKey: Boolean) {
+        if (released || generation != encoderGeneration || videoSourceMode != VideoSourceMode.ENCODER) return
+        if (!isConfig) PerfStats.recordMirrorFrame(data.size)
+        deliverVideoFrame(data, isConfig, isKey, isPassthrough = false)
+    }
+
+    private fun onAaPassthroughFrame(isConfig: Boolean, nal: ByteArray, isKey: Boolean) {
+        if (videoSourceMode != VideoSourceMode.AA_PASSTHROUGH) return
+        val guard = HeadUnitVideoGuard.validateFrame(nal, isConfig)
+        if (!guard.ok) {
+            logger.log("HeadUnitVideoGuard rejected passthrough frame (${guard.reason}) -> switching to safe ENCODER")
+            passthroughBlacklistedForSession = true
+            aaWatchdog.post {
+                if (!released && videoSourceMode == VideoSourceMode.AA_PASSTHROUGH) {
+                    switchToEncoderMode(keepProbe = true, showHome = false)
+                }
+            }
+            return
+        }
+        if (!isConfig) {
+            if (passthroughFirstFrameAtMs == 0L) {
+                passthroughFirstFrameAtMs = SystemClock.elapsedRealtime()
+            }
+            PerfStats.recordAaFrame(nal.size)
+            PerfStats.recordMirrorFrame(nal.size)
+            aaWatchdog.removeCallbacks(coldStartFallbackRunnable)
+        }
+        deliverVideoFrame(nal, isConfig, isKey, isPassthrough = true)
+    }
+
+    private fun deliverVideoFrame(data: ByteArray, isConfig: Boolean, isKey: Boolean, isPassthrough: Boolean) {
+        val expectedMode = if (isPassthrough) VideoSourceMode.AA_PASSTHROUGH else VideoSourceMode.ENCODER
+        val pull = (config?.wantFps ?: 0) <= 0
+        var armRuleB = false
+        var cancelRuleB = false
         synchronized(frameLock) {
+            if (videoSourceMode != expectedMode) return
+            framesEncoded++
+            if (framesEncoded <= 2) {
+                logger.log("video output (passthrough=$isPassthrough) #$framesEncoded config=$isConfig key=$isKey ${data.size} bytes")
+            }
             if (isConfig) {
                 codecConfig = data
                 configSent = false
-                return
+                waitingForKey = true
+                discardingUntilKeyframe = true
+                lastSentFrame = null
+                lastKeyFrame = null
+                lastStarvationRepeat = null
+                pullQueue.clear()
+                if (isPassthrough && dataStream != null && framesSent > 0L) armRuleB = true
+                return@synchronized
             }
             if (isKey) {
                 lastKeyFrame = data
                 discardingUntilKeyframe = false
+                if (isPassthrough) cancelRuleB = true
             } else if (discardingUntilKeyframe) {
                 return
             }
             val stream = dataStream ?: return
-            // The car's decoder needs to start on a keyframe.
             if (waitingForKey) {
-                if (!isKey) { encoder?.requestKeyFrame(); return }
+                if (!isKey) {
+                    if (!isPassthrough) encoder?.requestKeyFrame()
+                    return
+                }
                 waitingForKey = false
+                if (isPassthrough) cancelRuleB = true
             }
             if (pull) {
                 if (pendingRequests > 0) {
                     pendingRequests--
-                    sendFrameLocked(stream, data)
-                    return
-                }
-                if (pullQueue.size >= MAX_PULL_QUEUE) {
-                    if (!isKey) {
-                        // Drop the whole stale backlog, not just this frame --
-                        // letting the car drain MAX_PULL_QUEUE buffered-but-old
-                        // frames just replays old motion instead of catching
-                        // up, which is the "repeats motion" symptom.
-                        dev.caraalink.diagnostics.PerfStats.mirrorFramesDropped += pullQueue.size
-                        pullQueue.clear()
-                        discardingUntilKeyframe = true
-                        encoder?.requestKeyFrame()
-                        return
+                    if (pendingRequests > 0) {
+                        oldestPendingAtMs = SystemClock.elapsedRealtime()
                     }
-                    dev.caraalink.diagnostics.PerfStats.mirrorFramesDropped += pullQueue.size
-                    pullQueue.clear()
+                    if (!sendFrameLocked(stream, data)) {
+                        if (isPassthrough) {
+                            armRuleB = true
+                            cancelRuleB = false
+                        } else {
+                            encoder?.requestKeyFrame()
+                        }
+                    }
+                } else {
+                    if (pullQueue.size >= MAX_PULL_QUEUE) {
+                        if (!isKey) {
+                            PerfStats.mirrorFramesDropped += pullQueue.size + 1
+                            pullQueue.clear()
+                            discardingUntilKeyframe = true
+                            if (!isPassthrough) encoder?.requestKeyFrame() else armRuleB = true
+                        } else {
+                            PerfStats.mirrorFramesDropped += pullQueue.size
+                            pullQueue.clear()
+                            pullQueue.add(data)
+                        }
+                    } else {
+                        pullQueue.add(data)
+                    }
                 }
-                pullQueue.add(data)
-                return
-            }
-            if (stream.backlogBytes() > MAX_PUSH_BACKLOG) {
-                if (!isKey) {
-                    stream.clearBacklog()
-                    discardingUntilKeyframe = true
-                    encoder?.requestKeyFrame()
-                    return
+            } else {
+                if (stream.backlogBytes() > MAX_PUSH_BACKLOG) {
+                    if (!isKey) {
+                        stream.clearBacklog()
+                        discardingUntilKeyframe = true
+                        if (!isPassthrough) encoder?.requestKeyFrame() else armRuleB = true
+                    } else {
+                        stream.clearBacklog()
+                        if (!sendFrameLocked(stream, data)) {
+                            if (isPassthrough) {
+                                armRuleB = true
+                                cancelRuleB = false
+                            } else {
+                                encoder?.requestKeyFrame()
+                            }
+                        }
+                    }
+                } else {
+                    if (!sendFrameLocked(stream, data)) {
+                        if (isPassthrough) {
+                            armRuleB = true
+                            cancelRuleB = false
+                        } else {
+                            encoder?.requestKeyFrame()
+                        }
+                    }
                 }
-                stream.clearBacklog()
             }
-            sendFrameLocked(stream, data)
+        }
+        if (cancelRuleB) {
+            aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
+        } else if (armRuleB) {
+            aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
+            aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
         }
     }
 
     companion object {
         private const val TAG = "CarSession"
         private const val DEFAULT_BITRATE = 3_000_000
-        private const val APPSTATUS_BACKGROUND = 0x20030
-        private const val MAX_PULL_QUEUE = 8
+        private const val MAX_PULL_QUEUE = 30
         private const val ENCODER_STALL_MS = 500L
         private const val MAX_PUSH_BACKLOG = 2 * 1024 * 1024
         private const val AA_WATCHDOG_CHECK_MS = 5_000L
@@ -739,7 +1252,17 @@ class CarSession(
         private const val AA_WATCHDOG_STARTUP_MS = 60_000L
         private const val AA_WATCHDOG_STALL_MAX_MS = 60_000L
         private const val AA_TEARDOWN_RESTART_DELAY_MS = 1_500L
+        private const val AA_TEARDOWN_GRACE_WINDOW_MS = 2_500L
+        private const val AA_SERVER_POLL_INTERVAL_MS = 150L
+        private const val AA_SERVER_POLL_TIMEOUT_MS = 3_000L
         private const val AA_SERVER_RECOVERY_RETRY_MS = 7_000L
+        private const val PASSTHROUGH_COLD_START_FALLBACK_MS = 6_000L
+        private const val PASSTHROUGH_IDR_TIMEOUT_MS = 2_500L
+        private const val PULL_MODE_FPS = 60
+        private const val NOTIFICATION_ID_HU_SAFETY = 4
+        private const val BITRATE_ADAPT_INTERVAL_MS = 2_000L
+        private const val BITRATE_ADAPT_LOG_REPEAT_RATIO = 0.03f
+        private const val DEBUG_TELEMETRY_INTERVAL_MS = 5_000L
 
         // AA's head unit server never answers again after a connection we close, so probe by bind, not connect.
         internal fun isListening(port: Int): Boolean = runCatching {

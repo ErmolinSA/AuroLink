@@ -1,19 +1,34 @@
 package dev.caraalink.diagnostics
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
 import androidx.core.content.FileProvider
+import dev.caraalink.BuildConfig
+import dev.caraalink.aa.PassthroughCircuitBreaker
+import dev.caraalink.accessibility.HeadUnitServerLauncher
+import dev.caraalink.connection.ConnectionStateHolder
+import dev.caraalink.link.CarScreenInfo
+import dev.caraalink.settings.AppSettings
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileWriter
 import java.io.Writer
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Writes timestamped lines to ONE shared, app-wide log file (no more
@@ -24,7 +39,13 @@ import java.util.concurrent.TimeUnit
  * Purely a diagnostic tool -- nothing it writes is consumed by the app
  * itself.
  */
-class DiagnosticLogger(private val context: Context, private val tag: String) {
+class DiagnosticLogger(
+    private val context: Context,
+    private val tag: String,
+    private val uriResolver: (File) -> Uri = { file ->
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    },
+) {
 
     fun log(line: String) = write(context, System.currentTimeMillis(), "[$tag] $line")
 
@@ -45,16 +66,56 @@ class DiagnosticLogger(private val context: Context, private val tag: String) {
     /** Builds a share-sheet [Intent] for the current log file. */
     fun shareLatestIntent(): Intent = shareFileIntent(latestLogFile())
 
-    fun shareFileIntent(file: File): Intent {
-        val uri: Uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            file,
-        )
+    enum class MessengerTarget(val packages: List<String>) {
+        TELEGRAM(
+            listOf(
+                "org.telegram.messenger",
+                "org.telegram.messenger.web",
+                "org.thunderdog.challegram",
+            ),
+        ),
+        MAX(listOf("ru.oneme.app")),
+    }
+
+    fun shareFileIntent(file: File, caption: String? = null): Intent {
+        val uri: Uri = uriResolver(file)
         return Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_STREAM, uri)
+            if (!caption.isNullOrBlank()) {
+                putExtra(Intent.EXTRA_TEXT, caption)
+            }
+            clipData = android.content.ClipData.newRawUri(file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    /**
+     * Resolves an installed package for [target] that can receive `ACTION_SEND` (`text/plain`),
+     * or null if the messenger is not installed on this device.
+     */
+    fun resolveMessengerPackage(target: MessengerTarget): String? {
+        val pm = context.packageManager
+        for (pkg in target.packages) {
+            val probe = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                setPackage(pkg)
+            }
+            if (pm.resolveActivity(probe, 0) != null) {
+                return pkg
+            }
+        }
+        return null
+    }
+
+    /**
+     * Builds a direct share [Intent] targeting [target] (Telegram or MAX) if installed,
+     * returning `intent to true` for a direct match or `null` if not installed.
+     */
+    fun shareFileToMessengerIntent(file: File, target: MessengerTarget, caption: String? = null): Intent? {
+        val pkg = resolveMessengerPackage(target) ?: return null
+        return shareFileIntent(file, caption).apply {
+            setPackage(pkg)
         }
     }
 
@@ -66,7 +127,11 @@ class DiagnosticLogger(private val context: Context, private val tag: String) {
      * tap. Returns the saved file's display name, or null on failure.
      */
     fun saveToDownloads(file: File): String? {
-        val name = "CarAALink-${file.name}"
+        val name = if (file.name.startsWith("aurolink-", ignoreCase = true)) {
+            file.name
+        } else {
+            "AuroLink-${file.name}"
+        }
         val resolver = context.contentResolver
         val values = android.content.ContentValues().apply {
             put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
@@ -74,64 +139,292 @@ class DiagnosticLogger(private val context: Context, private val tag: String) {
         }
         val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
         return runCatching {
-            resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+            val stream = resolver.openOutputStream(uri) ?: error("openOutputStream returned null")
+            stream.use { out -> file.inputStream().use { it.copyTo(out) } }
             name
+        }.onFailure {
+            runCatching { resolver.delete(uri, null, null) }
         }.getOrNull()
     }
 
     companion object {
         private const val MAX_BYTES_PER_FILE = 4L * 1024 * 1024 // 4 MiB, then roll over
+        private const val MAX_LOG_FILES = 5
+        private const val MAX_REPORT_FILES = 3
+        private const val MAX_REPORT_LOG_BYTES = 6L * 1024 * 1024 // cap merged report to 6 MiB for fast sharing
+        private const val MAX_QUEUE_CAPACITY = 4096
+        private const val MAX_RING_LINES = 400
         private val TIMESTAMP_FORMAT = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US)
 
+        private val ringLock = Any()
+        private val reportLock = Any()
+        private val reportSequence = AtomicLong(0)
+        private val recentBuffer = ArrayDeque<String>(MAX_RING_LINES)
+        private val markerCounter = AtomicInteger(0)
+
         // One thread owns the file and callers only enqueue, so the AA receive loop
-        // never waits on disk. The fields below are touched on that thread only.
-        private val writer = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue()) { r ->
-            Thread(r, "DiagnosticLogger").apply { isDaemon = true }
-        }
+        // never waits on disk. Bounded queue prevents OOM under heavy verbose logging.
+        private val writer = ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            LinkedBlockingQueue(MAX_QUEUE_CAPACITY),
+            { r -> Thread(r, "DiagnosticLogger").apply { isDaemon = true } },
+            ThreadPoolExecutor.DiscardOldestPolicy(),
+        )
 
         @Volatile
         private var currentFileRef: File? = null
         private var out: Writer? = null
         private var bytesWritten = 0L
+        private var fileSequence = 0L
 
-        private fun logDir(context: Context): File =
-            File(context.getExternalFilesDir(null), "logs").apply { mkdirs() }
+        private fun logDir(context: Context): File {
+            val base = context.filesDir ?: context.getExternalFilesDir(null)
+            return File(base, "logs").apply { mkdirs() }
+        }
+
+        private fun pruneOldFiles(dir: File, keep: File) = synchronized(reportLock) {
+            val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") } ?: return
+            if (files.size <= MAX_LOG_FILES) return
+            files.sortedBy { it.lastModified() }
+                .filter { it != keep }
+                .take((files.size - MAX_LOG_FILES).coerceAtLeast(0))
+                .forEach { runCatching { it.delete() } }
+        }
+
+        private fun pruneOldReports(dir: File, keep: File) = synchronized(reportLock) {
+            val reports = dir.listFiles { f ->
+                f.isFile && f.name.startsWith("aurolink-report-") && f.name.endsWith(".txt")
+            } ?: return
+            if (reports.size <= MAX_REPORT_FILES) return
+            reports.sortedBy { it.lastModified() }
+                .filter { it != keep }
+                .take((reports.size - MAX_REPORT_FILES).coerceAtLeast(0))
+                .forEach { runCatching { it.delete() } }
+        }
 
         private fun currentFile(context: Context): File {
             val existing = currentFileRef
             if (existing != null && out != null && bytesWritten <= MAX_BYTES_PER_FILE) return existing
-            out?.close()
-            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-            val file = File(logDir(context), "caraalink-$stamp.log")
+            runCatching { out?.close() }
+            val dir = logDir(context)
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
+            val seq = ++fileSequence
+            val file = File(dir, "caraalink-$stamp-$seq.log")
             out = BufferedWriter(FileWriter(file, true))
             bytesWritten = file.length()
-            return file.also { currentFileRef = it }
+            currentFileRef = file
+            pruneOldFiles(dir, file)
+            return file
         }
 
-        private fun write(context: Context, timeMs: Long, line: String) = writer.execute {
-            runCatching {
-                currentFile(context)
-                val text = "${TIMESTAMP_FORMAT.format(Date(timeMs))}  $line\n"
-                out?.write(text)
-                bytesWritten += text.length
-                if (writer.queue.isEmpty()) out?.flush()
+        private fun write(context: Context, timeMs: Long, line: String) {
+            val appCtx = context.applicationContext ?: context
+            val formatted = "${synchronized(TIMESTAMP_FORMAT) { TIMESTAMP_FORMAT.format(Date(timeMs)) }}  $line"
+            synchronized(ringLock) {
+                if (recentBuffer.size >= MAX_RING_LINES) recentBuffer.removeFirst()
+                recentBuffer.addLast(formatted)
+            }
+            writer.execute {
+                runCatching {
+                    currentFile(appCtx)
+                    val text = "$formatted\n"
+                    out?.write(text)
+                    bytesWritten += text.toByteArray(Charsets.UTF_8).size
+                    if (writer.queue.isEmpty()) out?.flush()
+                }
             }
         }
 
-        private fun flushedCurrentFile(context: Context): File =
-            runCatching { writer.submit<File> { currentFile(context).also { out?.flush() } }.get(2, TimeUnit.SECONDS) }
-                .getOrElse { currentFileRef ?: File(logDir(context), "caraalink.log") }
+        /** Fast, non-blocking snapshot of the latest in-memory log lines for the live debug console. */
+        fun recentLines(limit: Int = 250): List<String> = synchronized(ringLock) {
+            if (recentBuffer.isEmpty()) return emptyList()
+            val list = ArrayList<String>(recentBuffer.size)
+            list.addAll(recentBuffer)
+            if (list.size > limit) list.subList(list.size - limit, list.size).toList() else list
+        }
+
+        /** Writes a prominent numbered marker + live state snapshot into the log for post-drive analysis. */
+        fun recordMarker(context: Context, note: String = ""): Int {
+            val id = markerCounter.incrementAndGet()
+            val snap = ConnectionStateHolder.snapshot
+            val suffix = if (note.isNotBlank()) " note=$note" else ""
+            val summary = "=== USER MARKER #$id$suffix === " +
+                "phase=${snap.phase} mode=${PerfStats.activeVideoMode} car=${CarScreenInfo.width}x${CarScreenInfo.height} " +
+                "mirror=${PerfStats.mirrorFps.toInt()}fps/${PerfStats.mirrorKbps.toInt()}kbps " +
+                "aa=${PerfStats.aaFps.toInt()}fps/${PerfStats.aaKbps.toInt()}kbps " +
+                "drops=${PerfStats.mirrorFramesDropped} rx=${snap.bytesRead} tx=${snap.bytesWritten} " +
+                "err=${snap.lastError ?: "-"} safety=${PassthroughCircuitBreaker.statusSummary(context)}"
+            write(context, System.currentTimeMillis(), "[marker] $summary")
+            return id
+        }
+
+        /** Human-readable diagnostic header capturing device, build, settings, permissions, and live state. */
+        fun buildDiagnosticSnapshot(context: Context): String {
+            val appCtx = context.applicationContext ?: context
+            val snap = ConnectionStateHolder.snapshot
+            val now = synchronized(TIMESTAMP_FORMAT) { TIMESTAMP_FORMAT.format(Date()) }
+            val a11y = runCatching { HeadUnitServerLauncher.isAccessibilityServiceEnabled(appCtx) }.getOrDefault(false)
+            val battery = runCatching {
+                appCtx.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(appCtx.packageName) == true
+            }.getOrDefault(false)
+            val mic = runCatching {
+                appCtx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+            val notify = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || runCatching {
+                appCtx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+            val btOutputs = runCatching {
+                val am = appCtx.getSystemService(AudioManager::class.java)
+                am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    ?.filter { dev ->
+                        dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET || dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+                    }
+                    ?.joinToString(", ") { "${it.productName}(type=${it.type})" }
+                    ?.ifEmpty { "none" } ?: "unavailable"
+            }.getOrDefault("error")
+
+            return buildString {
+                appendLine("================ AUROLINK DIAGNOSTIC REPORT ================")
+                appendLine("generatedAt: $now")
+                appendLine("app: versionName=${BuildConfig.VERSION_NAME} versionCode=${BuildConfig.VERSION_CODE} gitSha=${BuildConfig.GIT_SHA}")
+                appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL} (device=${Build.DEVICE}, Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})")
+                appendLine("locale: ${appCtx.resources.configuration.locales[0]}")
+                appendLine("--- CONNECTION & RUNTIME ---")
+                appendLine("phase: ${snap.phase}")
+                appendLine("accessory: ${snap.accessoryManufacturer ?: "-"} / ${snap.accessoryModel ?: "-"}")
+                appendLine("bytes: read=${snap.bytesRead} written=${snap.bytesWritten} reconnectAttempts=${snap.reconnectAttempts}")
+                appendLine("lastError: ${snap.lastError ?: "-"}")
+                appendLine("carScreenInfo: ${CarScreenInfo.width}x${CarScreenInfo.height} portrait=${CarScreenInfo.isPortrait} btMac=${CarScreenInfo.bluetoothAddress ?: "-"}")
+                appendLine("videoPipeline: mode=${PerfStats.activeVideoMode} activeRes=${PerfStats.activeCarResolution}")
+                appendLine("perf: mirror=${PerfStats.mirrorFps.toInt()}fps/${PerfStats.mirrorKbps.toInt()}kbps aa=${PerfStats.aaFps.toInt()}fps/${PerfStats.aaKbps.toInt()}kbps drops=${PerfStats.mirrorFramesDropped} aaReconnects=${PerfStats.aaReconnects}")
+                appendLine("aaDecode: ${PerfStats.aaDecodeSummary(null)}")
+                appendLine("huSafety: ${PassthroughCircuitBreaker.statusSummary(appCtx)}")
+                appendLine("--- READINESS & AUDIO ---")
+                appendLine("permissions: accessibility=$a11y batteryExempt=$battery mic=$mic notifications=$notify")
+                appendLine("btAudioOutputs: $btOutputs")
+                appendLine("--- SETTINGS ---")
+                appendLine("debugMode=${AppSettings.debugMode(appCtx)} verboseLogging=${AppSettings.verboseLogging(appCtx)} debugOverlay=${AppSettings.debugOverlay(appCtx)} autoSaveCrash=${AppSettings.autoSaveCrashLog(appCtx)}")
+                appendLine("aaAutoLaunch=${AppSettings.aaAutoLaunch(appCtx)} transparentMode=${AppSettings.aaTransparentMode(appCtx)} directH264=${AppSettings.aaDirectH264(appCtx)}")
+                appendLine("orientation=${AppSettings.carOrientation(appCtx)} resMode=${AppSettings.resolutionMode(appCtx)} customRes=${AppSettings.customResolution(appCtx)} force720p=${AppSettings.videoDownscale720p(appCtx)}")
+                appendLine("fps=${AppSettings.frameRate(appCtx)} bitrateKbps=${AppSettings.videoBitrateKbps(appCtx)} dpiAuto=${AppSettings.videoDpiAuto(appCtx)} dpiManual=${AppSettings.manualVideoDpi(appCtx)}")
+                appendLine("fillMode=${AppSettings.aaFillMode(appCtx)} autoCrop=${AppSettings.aaAutoCrop(appCtx)} audioRoute=${AppSettings.aaAudioRoute(appCtx)}")
+                appendLine("autoStartServer=${AppSettings.autoStartHeadUnitServer(appCtx)} autoReconnectUsb=${AppSettings.autoReconnectUsb(appCtx)} carColor=${AppSettings.carBodyColor(appCtx).key}")
+                appendLine("============================================================")
+            }
+        }
+
+        /**
+         * Creates a single self-contained report file combining the diagnostic snapshot header
+         * and the chronologically merged recent log files (capped to [MAX_REPORT_LOG_BYTES]).
+         */
+        fun createFullReportFile(context: Context): File {
+            val appCtx = context.applicationContext ?: context
+            flushedCurrentFile(appCtx)
+            return synchronized(reportLock) {
+                val dir = logDir(appCtx)
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
+                val report = File(dir, "aurolink-report-$stamp-${reportSequence.incrementAndGet()}.txt")
+                val temporary = File(dir, ".${report.name}.tmp")
+                try {
+                    val logFiles = (dir.listFiles { f -> f.isFile && f.name.endsWith(".log") } ?: emptyArray())
+                        .sortedBy { it.lastModified() }
+
+                    var remainingBudget = MAX_REPORT_LOG_BYTES
+                    val selected = ArrayDeque<Pair<File, Long>>()
+                    for (i in logFiles.indices.reversed()) {
+                        val f = logFiles[i]
+                        val len = f.length()
+                        if (len <= 0L) continue
+                        if (len <= remainingBudget) {
+                            selected.addFirst(f to 0L)
+                            remainingBudget -= len
+                        } else {
+                            if (remainingBudget > 0L) selected.addFirst(f to (len - remainingBudget))
+                            break
+                        }
+                    }
+
+                    BufferedWriter(FileWriter(temporary, false)).use { writerOut ->
+                        writerOut.write(buildDiagnosticSnapshot(appCtx))
+                        writerOut.write("\n")
+                        if (selected.isEmpty()) {
+                            writerOut.write("--- LOGS (in-memory tail) ---\n")
+                            for (line in recentLines(MAX_RING_LINES)) {
+                                writerOut.write(line)
+                                writerOut.write("\n")
+                            }
+                        } else {
+                            for ((file, offset) in selected) {
+                                writerOut.write("\n--- FILE: ${file.name} (${file.length()} bytes, offset=$offset) ---\n")
+                                file.inputStream().use { input ->
+                                    var toSkip = offset
+                                    while (toSkip > 0L) {
+                                        val skipped = input.skip(toSkip)
+                                        if (skipped <= 0L) break
+                                        toSkip -= skipped
+                                    }
+                                    if (offset > 0L) {
+                                        while (true) {
+                                            val byte = input.read()
+                                            if (byte == -1 || byte == '\n'.code) break
+                                        }
+                                    }
+                                    input.reader(Charsets.UTF_8).use { reader ->
+                                        val buffer = CharArray(8192)
+                                        while (true) {
+                                            val read = reader.read(buffer)
+                                            if (read <= 0) break
+                                            writerOut.write(buffer, 0, read)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!temporary.renameTo(report)) {
+                        throw java.io.IOException("Could not publish diagnostic report ${report.name}")
+                    }
+                    pruneOldReports(dir, report)
+                    report
+                } finally {
+                    if (temporary.exists()) temporary.delete()
+                }
+            }
+        }
+
+        private fun flushedCurrentFile(context: Context): File {
+            val appCtx = context.applicationContext ?: context
+            // Avoid 2-second self-deadlock if called during an uncaught exception on the logger thread itself.
+            if (Thread.currentThread().name == "DiagnosticLogger") {
+                return runCatching { currentFile(appCtx).also { out?.flush() } }
+                    .getOrElse { currentFileRef ?: File(logDir(appCtx), "caraalink.log") }
+            }
+            return runCatching { writer.submit<File> { currentFile(appCtx).also { out?.flush() } }.get(2, TimeUnit.SECONDS) }
+                .getOrElse { currentFileRef ?: File(logDir(appCtx), "caraalink.log") }
+        }
 
         /** Deletes every rolled-over log file and starts fresh on the next write. */
-        fun clearAll(context: Context) {
-            runCatching {
-                writer.submit {
-                    runCatching { out?.close() }
-                    out = null
-                    currentFileRef = null
-                    logDir(context).listFiles()?.forEach { it.delete() }
+        fun clearAll(context: Context): Boolean {
+            val appCtx = context.applicationContext ?: context
+            return runCatching {
+                writer.submit<Boolean> {
+                    synchronized(reportLock) {
+                        synchronized(ringLock) { recentBuffer.clear() }
+                        markerCounter.set(0)
+                        runCatching { out?.close() }
+                        out = null
+                        bytesWritten = 0L
+                        currentFileRef = null
+                        logDir(appCtx).listFiles()?.forEach { it.delete() }
+                    }
+                    true
                 }.get(2, TimeUnit.SECONDS)
-            }
+            }.getOrDefault(false)
         }
     }
 }

@@ -19,18 +19,24 @@ class PxcChannel(
     private val onClientInfo: (JSONObject) -> Unit,
     /** Body for the reply to a car request, or null for an empty ack. */
     private val replyBody: (cmd: Int) -> ByteArray? = { null },
+    private val onBluetoothAddress: (String) -> Unit = {},
 ) : AdbTransport.StreamHandler {
 
+    private val stateLock = Any()
     private val buffers = HashMap<Int, ByteArray>()
     private val channelOf = HashMap<Int, Int>()
 
-    override fun onOpen(stream: MirrorStream) {
-        buffers[stream.localId] = ByteArray(0)
+    override fun onOpen(stream: MirrorStream) = synchronized(stateLock) {
+        if (!stream.closed) buffers[stream.localId] = ByteArray(0)
     }
 
-    override fun onClose(stream: MirrorStream) {
+    override fun onClose(stream: MirrorStream) = synchronized(stateLock) {
         buffers.remove(stream.localId)
-        if (channelOf.remove(stream.localId) == P2C_CHANNEL) stopHeartbeat(stream)
+        val kind = channelOf.remove(stream.localId)
+        if (kind == P2C_CHANNEL && p2cStream === stream) {
+            p2cStream = null
+            stopHeartbeat()
+        }
     }
 
     private var heartbeat: Thread? = null
@@ -54,7 +60,9 @@ class PxcChannel(
         heartbeat = Thread({
             try {
                 while (!stream.closed) {
-                    stream.write(head(HEARTBEAT, ByteArray(0), 0))
+                    if (shouldSendHeartbeat(stream)) {
+                        stream.write(head(HEARTBEAT, ByteArray(0), 0))
+                    }
                     Thread.sleep(1000)
                 }
             } catch (_: InterruptedException) {
@@ -62,42 +70,60 @@ class PxcChannel(
         }, "PxcHeartbeat").also { it.isDaemon = true; it.start() }
     }
 
-    private fun stopHeartbeat(stream: MirrorStream) {
+    private fun stopHeartbeat() {
         heartbeat?.interrupt()
         heartbeat = null
     }
 
     override fun onData(stream: MirrorStream, data: ByteArray) {
-        var buf = (buffers[stream.localId] ?: ByteArray(0)) + data
-        while (buf.size >= 16) {
-            val bb = ByteBuffer.wrap(buf, 0, 16).order(ByteOrder.LITTLE_ENDIAN)
-            val cmd = bb.getInt(0)
-            val total = bb.getInt(4)
-            if (cmd xor total != bb.getInt(8) || total < 16) {
-                logger.log("PXC bad head on ${stream.localId}, dropping ${buf.size} bytes")
-                buf = ByteArray(0)
-                break
+        val packets = ArrayList<Triple<Int, Int, ByteArray>>()
+        synchronized(stateLock) {
+            if (stream.closed) return
+            var buf = (buffers[stream.localId] ?: ByteArray(0)) + data
+            while (buf.size >= 16) {
+                val bb = ByteBuffer.wrap(buf, 0, 16).order(ByteOrder.LITTLE_ENDIAN)
+                val cmd = bb.getInt(0)
+                val total = bb.getInt(4)
+                if (cmd xor total != bb.getInt(8) || total < 16 || total > MAX_PACKET_BYTES) {
+                    logger.log("PXC bad head on ${stream.localId} (total=$total), dropping ${buf.size} bytes")
+                    buf = ByteArray(0)
+                    break
+                }
+                if (buf.size < total) break
+                val body = buf.copyOfRange(16, total)
+                val extra = bb.getInt(12)
+                buf = buf.copyOfRange(total, buf.size)
+                packets.add(Triple(cmd, extra, body))
             }
-            if (buf.size < total) break
-            val body = buf.copyOfRange(16, total)
-            buf = buf.copyOfRange(total, buf.size)
-            handle(stream, cmd, bb.getInt(12), body)
+            if (!stream.closed) {
+                buffers[stream.localId] = buf
+            } else {
+                buffers.remove(stream.localId)
+            }
         }
-        buffers[stream.localId] = buf
+        for ((cmd, extra, body) in packets) {
+            handle(stream, cmd, extra, body)
+        }
     }
 
     private fun handle(stream: MirrorStream, cmd: Int, extra: Int, body: ByteArray) {
-        if (channelOf[stream.localId] == null) {
-            channelOf[stream.localId] = cmd
+        val kind = synchronized(stateLock) {
+            val existing = channelOf[stream.localId]
+            if (existing == null) {
+                channelOf[stream.localId] = cmd
+                if (cmd == P2C_CHANNEL) {
+                    p2cStream = stream
+                    startHeartbeat(stream)
+                }
+                null
+            } else existing
+        }
+        if (kind == null) {
             logger.log("PXC channel open 0x${hex(cmd)} on stream ${stream.localId}")
             stream.write(head(cmd + 1, ByteArray(0), extra))
-            if (cmd == P2C_CHANNEL) {
-                p2cStream = stream
-                startHeartbeat(stream)
-            }
             return
         }
-        if (channelOf[stream.localId] == P2C_CHANNEL) {
+        if (kind == P2C_CHANNEL) {
             // Replies to our requests; never answer these.
             if (cmd != HEARTBEAT + 1) logger.log("PXC P2C reply 0x${hex(cmd)} len=${body.size}" + preview(body))
             return
@@ -107,10 +133,28 @@ class PxcChannel(
         }
         when {
             cmd == CLIENT_INFO -> {
-                runCatching { onClientInfo(JSONObject(String(body, Charsets.UTF_8))) }
+                runCatching {
+                    val json = JSONObject(String(body, Charsets.UTF_8))
+                    onClientInfo(json)
+                    extractBluetoothAddress(json, "btAddress")
+                }
                 stream.write(head(cmd + 1, clientInfoReply(), 0))
             }
+            cmd == BT_INFO -> {
+                runCatching {
+                    val json = JSONObject(String(body, Charsets.UTF_8))
+                    extractBluetoothAddress(json, "address")
+                }
+                if (needsReply(cmd)) stream.write(head(cmd + 1, replyBody(cmd) ?: ByteArray(0), 0))
+            }
             needsReply(cmd) -> stream.write(head(cmd + 1, replyBody(cmd) ?: ByteArray(0), 0))
+        }
+    }
+
+    private fun extractBluetoothAddress(json: JSONObject, key: String) {
+        val raw = json.optString(key, "").trim()
+        if (CarScreenInfo.isValidBluetoothMac(raw)) {
+            onBluetoothAddress(raw.uppercase(java.util.Locale.US))
         }
     }
 
@@ -149,7 +193,12 @@ class PxcChannel(
 
     companion object {
         const val CLIENT_INFO = 0x10010
+        const val BT_INFO = 0x10400
         const val P2C_CHANNEL = 0x20000
         const val HEARTBEAT = 0x70000000
+        const val MAX_PACKET_BYTES = 1024 * 1024
+
+        /** Avoid piling up stale heartbeats when the head unit's P2C stream is backed up. */
+        internal fun shouldSendHeartbeat(stream: MirrorStream): Boolean = !stream.closed && stream.backlogBytes() == 0
     }
 }

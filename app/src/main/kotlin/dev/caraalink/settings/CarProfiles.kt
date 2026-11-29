@@ -24,6 +24,11 @@ object CarProfiles {
         "video_bitrate_kbps",
         "video_dpi_auto",
         "video_dpi_manual",
+        "aa_auto_crop",
+        "video_downscale_720p",
+        "aa_auto_launch",
+        "aa_transparent_mode",
+        "aa_direct_h264",
         "aa_fill_mode",
         "aa_audio_route",
     )
@@ -57,7 +62,10 @@ object CarProfiles {
         val defaults = PreferenceManagerCompat.default(context)
         val editor = defaults.edit()
         for (key in PROFILE_KEYS) {
-            if (!snapshot.has(key)) continue
+            if (!snapshot.has(key)) {
+                editor.remove(key)
+                continue
+            }
             when (val value = snapshot.get(key)) {
                 is Boolean -> editor.putBoolean(key, value)
                 else -> editor.putString(key, value.toString())

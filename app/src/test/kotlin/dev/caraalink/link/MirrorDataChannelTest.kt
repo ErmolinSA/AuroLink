@@ -21,7 +21,7 @@ class MirrorDataChannelTest {
     @Before
     fun setUp() {
         val context = mock(Context::class.java)
-        `when`(context.getExternalFilesDir(null)).thenReturn(createTempDir())
+        `when`(context.getExternalFilesDir(null)).thenReturn(kotlin.io.path.createTempDirectory().toFile())
         host = FakeMirrorHost()
         channel = MirrorDataChannel(DiagnosticLogger(context, "test"), host)
         stream = FakeStream()

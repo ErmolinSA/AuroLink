@@ -40,7 +40,7 @@ import javax.net.ssl.SSLSocket
  * [dev.caraalink.diagnostics.AdbHandshakeProbe]).
  */
 class AaTlsReceiver(
-    private val context: Context,
+    context: Context,
     private val config: Config = Config(),
 ) {
 
@@ -79,6 +79,7 @@ class AaTlsReceiver(
     @Volatile
     var statusSink: ((String) -> Unit)? = null
 
+    private val context = context.applicationContext as android.app.Application
     private val logger = DiagnosticLogger(context, "aa-tls")
     private val running = AtomicBoolean(false)
     private val socketLock = Any()
@@ -105,7 +106,7 @@ class AaTlsReceiver(
 
         Log.i(TAG, "start mode=${config.mode} role=${config.tlsRole} ${config.host}:${config.port}")
         logger.log("=== AA TLS receiver: mode=${config.mode} role=${config.tlsRole} ${config.host}:${config.port}")
-        statusSink?.invoke("AA: connecting to ${config.host}:${config.port}")
+        statusSink?.invoke(context.getString(dev.caraalink.R.string.tls_connecting, config.host, config.port))
         logger.log(identity.describe())
 
         val t = Thread({ run(config, identity) }, "AaTlsReceiver").apply { isDaemon = true }
@@ -169,7 +170,7 @@ class AaTlsReceiver(
             if (attemptDial(cfg, identity, role)) return
         }
         logger.log("ERROR no TLS role completed a handshake against ${cfg.host}:${cfg.port}")
-        statusSink?.invoke("AA: no handshake with ${cfg.host}:${cfg.port}")
+        statusSink?.invoke(context.getString(dev.caraalink.R.string.tls_handshake_failed, cfg.host, cfg.port))
         Log.e(TAG, "dial: every role failed")
     }
 
@@ -259,7 +260,7 @@ class AaTlsReceiver(
     private fun logSession(ssl: SSLSocket, role: TlsRole) {
         val session = ssl.session
         logger.log("TLS ESTABLISHED role=${role.name} protocol=${session.protocol} cipher=${session.cipherSuite}")
-        statusSink?.invoke("AA: TLS ${session.protocol} up")
+        statusSink?.invoke(context.getString(dev.caraalink.R.string.tls_connected, session.protocol))
 
         val peer = runCatching { session.peerCertificates }.getOrNull()
         if (peer.isNullOrEmpty()) {

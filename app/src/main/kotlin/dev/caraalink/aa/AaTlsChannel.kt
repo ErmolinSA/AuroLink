@@ -3,6 +3,7 @@ package dev.caraalink.aa
 import dev.caraalink.diagnostics.DiagnosticLogger
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import javax.net.ssl.SSLEngine
@@ -32,9 +33,23 @@ class AaTlsChannel(
         val frames: Int,
     )
 
+    private class PendingMessage(
+        val messageType: Int,
+        val payload: ByteArrayOutputStream = ByteArrayOutputStream(),
+        var frames: Int = 0,
+    )
+
+    private val sslLock = Any()
+    private val writeLock = Any()
     private var pending = ByteArray(0)
+    private val inFlight = HashMap<Int, PendingMessage>()
     private val appOut = ByteBuffer.allocate(engine.session.applicationBufferSize.coerceAtLeast(64 * 1024))
-    private val netOut = ByteBuffer.allocate(engine.session.packetBufferSize)
+    private val netOut = ByteBuffer.allocate(engine.session.packetBufferSize.coerceAtLeast(32 * 1024))
+
+    companion object {
+        private const val MAX_PLAINTEXT_CHUNK_BYTES = 0x4000
+        private const val MAX_REASSEMBLED_BYTES = 4 * 1024 * 1024
+    }
 
     /** Sends an ENCRYPTED control-channel message: payload is TLS-wrapped. */
     fun sendControlEncrypted(messageId: Int, body: ByteArray) =
@@ -61,55 +76,92 @@ class AaTlsChannel(
     fun sendChannelSpecific(channelId: Int, messageId: Int, body: ByteArray) =
         sendEncrypted(channelId, AaFraming.MESSAGE_SPECIFIC, messageId, body)
 
-    @Synchronized
     private fun sendEncrypted(channelId: Int, messageType: Int, messageId: Int, body: ByteArray) {
         val plain = ByteArray(2 + body.size)
         AaFraming.putU16(plain, 0, messageId)
         body.copyInto(plain, 2)
-        val cipher = wrap(plain)
-        val frame = AaFraming.frame(channelId, AaFraming.FRAME_BULK, AaFraming.ENCRYPTION_ENCRYPTED, messageType, cipher)
+        var cipherBytes = 0
+        // Keep all fragments ordered under writeLock, including TLS sequence numbers.
+        synchronized(writeLock) {
+            if (plain.size <= MAX_PLAINTEXT_CHUNK_BYTES) {
+                cipherBytes += writeEncryptedFrame(
+                    channelId, messageType, AaFraming.FRAME_BULK, plain, plain.size,
+                )
+            } else {
+                var offset = 0
+                while (offset < plain.size) {
+                    val end = (offset + MAX_PLAINTEXT_CHUNK_BYTES).coerceAtMost(plain.size)
+                    val frameType = when {
+                        offset == 0 -> AaFraming.FRAME_FIRST
+                        end == plain.size -> AaFraming.FRAME_LAST
+                        else -> 0
+                    }
+                    cipherBytes += writeEncryptedFrame(
+                        channelId,
+                        messageType,
+                        frameType,
+                        plain.copyOfRange(offset, end),
+                        plain.size,
+                    )
+                    offset = end
+                }
+            }
+            output.flush()
+        }
         // One ack per video/audio frame is dozens of lines a second; failures are still logged by the caller.
         if (messageId != AaFraming.MSG_AV_MEDIA_ACK) {
             logger.log(
                 "TX ${AaFraming.controlMessageName(messageId)} on ${AaFraming.channelName(channelId)} " +
-                    "encrypted plain=${plain.size}B cipher=${cipher.size}B",
+                    "encrypted plain=${plain.size}B cipher=${cipherBytes}B",
             )
         }
-        output.write(frame)
-        output.flush()
+    }
+
+    private fun writeEncryptedFrame(
+        channelId: Int,
+        messageType: Int,
+        frameType: Int,
+        plain: ByteArray,
+        totalSize: Int,
+    ): Int {
+        val cipher = wrap(plain)
+        output.write(
+            AaFraming.frame(
+                channelId,
+                frameType,
+                AaFraming.ENCRYPTION_ENCRYPTED,
+                messageType,
+                cipher,
+                totalSize,
+            ),
+        )
+        return cipher.size
     }
 
     /** Sends a PLAINTEXT control-channel message. */
     fun sendControlPlain(messageId: Int, body: ByteArray) {
         val frame = AaFraming.controlMessage(messageId, body)
+        synchronized(writeLock) {
+            output.write(frame)
+            output.flush()
+        }
         logger.log("TX ${AaFraming.controlMessageName(messageId)} plain ${frame.size}B")
-        output.write(frame)
-        output.flush()
     }
 
-    /** Reads frames until one full message has been assembled and decrypted. */
+    /**
+     * Reads frames until one full message has been assembled and decrypted.
+     * Maintains per-channel reassembly state so interleaved frames from other
+     * channels (e.g. PING or AAC audio arriving mid-video-IDR) never corrupt
+     * or truncate each other, while TLS unwrap still runs in strict wire order.
+     */
     fun receiveMessage(): Message {
-        var channelId = -1
-        var messageType = AaFraming.MESSAGE_SPECIFIC
-        var expectedTotal = -1
-        var frames = 0
-        val acc = ByteArrayOutputStream()
-
         while (true) {
             val frame = readFrame()
-            frames++
-            if (channelId < 0) {
-                channelId = frame.channelId
-                messageType = frame.messageType
-            }
-            if (frame.isFirst) expectedTotal = frame.totalSize
-
             val plain = if (frame.encryption == AaFraming.ENCRYPTION_ENCRYPTED) {
                 unwrap(frame.payload)
             } else {
                 frame.payload
             }
-            acc.write(plain)
 
             // DiagnosticLogger.log() does a synchronous file open+append per
             // call. Video (and once active, mic) frames arrive dozens of
@@ -129,16 +181,39 @@ class AaTlsChannel(
                 )
             }
 
-            // A message ends at its LAST frame. Do NOT compare accumulated
-            // plaintext length against totalSize on encrypted frames: totalSize
-            // counts ciphertext, so the plaintext is always shorter (TLS
-            // overhead) and the loop would block forever waiting for bytes that
-            // already arrived.
-            if (frame.isLast) break
-            if (frames > 512) error("message did not terminate after $frames frames")
-        }
+            // Fast path: single-frame BULK message does not disturb any other
+            // channel's multi-frame reassembly buffer.
+            if (frame.isFirst && frame.isLast) {
+                inFlight.remove(frame.channelId)
+                return Message(frame.channelId, frame.messageType, plain, 1)
+            }
 
-        return Message(channelId, messageType, acc.toByteArray(), frames)
+            val entry = if (frame.isFirst) {
+                PendingMessage(frame.messageType).also { inFlight[frame.channelId] = it }
+            } else {
+                val existing = inFlight[frame.channelId]
+                if (existing == null) {
+                    logger.log("Discarding orphan AA frame ch=${frame.channelId}, type=${AaFraming.frameTypeName(frame.frameType)}")
+                    continue
+                }
+                existing
+            }
+            entry.frames++
+            if (entry.payload.size() + plain.size > MAX_REASSEMBLED_BYTES) {
+                inFlight.remove(frame.channelId)
+                error("message on ch=${frame.channelId} exceeds $MAX_REASSEMBLED_BYTES plaintext bytes")
+            }
+            entry.payload.write(plain)
+
+            if (frame.isLast) {
+                inFlight.remove(frame.channelId)
+                return Message(frame.channelId, entry.messageType, entry.payload.toByteArray(), entry.frames)
+            }
+            if (entry.frames > 512) {
+                inFlight.remove(frame.channelId)
+                error("message on ch=${frame.channelId} did not terminate after ${entry.frames} frames")
+            }
+        }
     }
 
     /**
@@ -146,17 +221,29 @@ class AaTlsChannel(
      * threads. [receiveMessage] (the session's own worker thread) calls
      * [unwrap] continuously; [sendTouch]-style sends can come from any
      * thread (e.g. [AaPreviewActivity]'s UI thread), so both [wrap] and
-     * [unwrap] are synchronized on the same monitor to serialize them.
+     * [unwrap] are synchronized on [sslLock] to serialize them.
      */
-    @Synchronized
-    private fun wrap(plain: ByteArray): ByteArray {
-        netOut.clear()
-        val result = engine.wrap(ByteBuffer.wrap(plain), netOut)
-        check(result.status != SSLEngineResult.Status.BUFFER_OVERFLOW) { "wrap overflow" }
-        netOut.flip()
-        val record = ByteArray(netOut.remaining())
-        netOut.get(record)
-        return record
+    private fun wrap(plain: ByteArray): ByteArray = synchronized(sslLock) {
+        val plainBuf = ByteBuffer.wrap(plain)
+        val out = ByteArrayOutputStream()
+        while (plainBuf.hasRemaining()) {
+            netOut.clear()
+            val result = engine.wrap(plainBuf, netOut)
+            check(result.status != SSLEngineResult.Status.BUFFER_OVERFLOW) { "wrap overflow" }
+            if (result.status == SSLEngineResult.Status.CLOSED) {
+                throw EOFException("TLS engine closed during wrap")
+            }
+            netOut.flip()
+            if (netOut.remaining() > 0) {
+                val chunk = ByteArray(netOut.remaining())
+                netOut.get(chunk)
+                out.write(chunk)
+            }
+            if (result.bytesConsumed() == 0 && result.bytesProduced() == 0) {
+                throw IllegalStateException("TLS wrap made no progress: ${result.status}")
+            }
+        }
+        out.toByteArray()
     }
 
     /**
@@ -164,10 +251,10 @@ class AaTlsChannel(
      * Unconsumed input is retained in [pending] across calls — dropping it
      * deadlocks the stream (that bug cost us a live session, see roadmap).
      */
-    @Synchronized
-    private fun unwrap(record: ByteArray): ByteArray {
+    private fun unwrap(record: ByteArray): ByteArray = synchronized(sslLock) {
         pending += record
         val out = ByteArrayOutputStream()
+        var closed = false
         while (pending.isNotEmpty()) {
             val buf = ByteBuffer.wrap(pending)
             appOut.clear()
@@ -186,12 +273,20 @@ class AaTlsChannel(
                     if (result.bytesProduced() == 0 && pending.isEmpty()) break
                 }
                 SSLEngineResult.Status.BUFFER_UNDERFLOW -> break
-                SSLEngineResult.Status.CLOSED -> break
+                SSLEngineResult.Status.CLOSED -> {
+                    closed = true
+                    break
+                }
                 SSLEngineResult.Status.BUFFER_OVERFLOW ->
                     throw IllegalStateException("unwrap overflow, need a larger app buffer")
+                null -> break
             }
         }
-        return out.toByteArray()
+        val bytes = out.toByteArray()
+        if (closed && bytes.isEmpty()) {
+            throw EOFException("TLS peer closed connection")
+        }
+        bytes
     }
 
     private fun readFrame(): AaFraming.Frame {

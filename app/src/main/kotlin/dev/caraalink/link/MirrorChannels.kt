@@ -16,14 +16,24 @@ data class CaptureConfig(
     val displayId: Int,
     val supportExtendProtocol: Int,
 ) {
-    val encodeWidth get() = width and 15.inv()
-    val encodeHeight get() = height and 15.inv()
+    val encodeWidth get() = alignEncodeDim(width)
+    val encodeHeight get() = alignEncodeDim(height)
 
     companion object {
+        /**
+         * Preserves standard 1080p dimensions verbatim (1080 % 8 == 0, coded as 1088
+         * macroblocks with SPS crop natively by Android MediaCodec & 1080p head units)
+         * so 1920x1080 / 1080x1920 passthrough matches exact AA resolution without
+         * truncating to 1072. Other sizes remain 16-aligned.
+         */
+        fun alignEncodeDim(dim: Int): Int = if (dim == 1080) 1080 else (dim and 15.inv())
+
         fun parse(b: ByteArray): CaptureConfig {
+            require(b.size >= 24) { "CONFIG_CAPTURE payload too short (${b.size}B < 24B)" }
             val bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
             val w = bb.short.toInt() and 0xFFFF
             val h = bb.short.toInt() and 0xFFFF
+            require(w >= 16 && h >= 16) { "CONFIG_CAPTURE invalid dimensions ${w}x${h}" }
             val fps = bb.int
             val enc = bb.int.let { if (it == 0) 1 else it }
             bb.int // supportCodec
@@ -54,7 +64,8 @@ data class CaptureConfig(
 interface MirrorStream {
     val localId: Int
     val closed: Boolean
-    fun write(data: ByteArray)
+    /** Returns false when the packet was rejected and must not be accounted as sent. */
+    fun write(data: ByteArray): Boolean
     fun backlogBytes(): Int
     fun clearBacklog()
 }
@@ -64,6 +75,7 @@ interface MirrorHost {
     fun onCaptureConfig(config: CaptureConfig)
     fun onStartVideo(): Boolean
     fun onTouch(action: Int, x: Int, y: Int)
+    fun onTouch(action: Int, x: Int, y: Int, slot: Int) = onTouch(action, x, y)
     fun onKey(key: Int)
     fun onDataStreamOpen(stream: MirrorStream)
     fun onDataStreamClosed(stream: MirrorStream)
@@ -101,10 +113,10 @@ class MirrorControlChannel(
     private val context: android.content.Context? = null,
 ) : AdbTransport.StreamHandler {
 
-    private val framers = HashMap<Int, ReqFramer>()
+    private val framers = java.util.concurrent.ConcurrentHashMap<Int, ReqFramer>()
 
     override fun onOpen(stream: MirrorStream) {
-        framers[stream.localId] = ReqFramer()
+        if (!stream.closed) framers[stream.localId] = ReqFramer()
     }
 
     override fun onClose(stream: MirrorStream) {
@@ -112,8 +124,11 @@ class MirrorControlChannel(
     }
 
     override fun onData(stream: MirrorStream, data: ByteArray) {
-        val framer = framers.getOrPut(stream.localId) { ReqFramer() }
-        framer.feed(data) { type, body -> handle(stream, type, body) }
+        if (stream.closed) return
+        val framer = framers.computeIfAbsent(stream.localId) { ReqFramer() }
+        synchronized(framer) {
+            framer.feed(data) { type, body -> handle(stream, type, body) }
+        }
     }
 
     private fun handle(stream: MirrorStream, type: Int, body: ByteArray) {
@@ -130,7 +145,11 @@ class MirrorControlChannel(
             REQ_GET_VERSION -> stream.write(req(0x31, ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(5002).putInt(1).array()))
             REQ_HEARTBEAT -> stream.write(req(0x41, null))
             REQ_CONFIG_CAPTURE -> {
-                val cfg = CaptureConfig.parse(body)
+                val cfg = runCatching { CaptureConfig.parse(body) }.getOrElse {
+                    logger.log("CONFIG_CAPTURE invalid: ${it.message}")
+                    stream.write(req(RLY_INIT_FAILED, null))
+                    return
+                }
                 logger.log("CONFIG_CAPTURE $cfg")
                 host.onCaptureConfig(cfg)
                 val rly = ByteBuffer.allocate(if (cfg.supportExtendProtocol != 0) 9 else 8).order(ByteOrder.LITTLE_ENDIAN)
@@ -145,12 +164,12 @@ class MirrorControlChannel(
                 val evType = bb.short.toInt()
                 val x = bb.short.toInt()
                 val y = bb.short.toInt()
-                bb.short // slot
+                val slot = bb.short.toInt()
                 val key = bb.short.toInt() and 0xFFFF
                 when (evType) {
-                    1 -> host.onTouch(MotionEvent.ACTION_UP, x, y)
-                    2 -> host.onTouch(MotionEvent.ACTION_DOWN, x, y)
-                    3 -> host.onTouch(MotionEvent.ACTION_MOVE, x, y)
+                    1 -> host.onTouch(MotionEvent.ACTION_UP, x, y, slot)
+                    2 -> host.onTouch(MotionEvent.ACTION_DOWN, x, y, slot)
+                    3 -> host.onTouch(MotionEvent.ACTION_MOVE, x, y, slot)
                     4 -> host.onKey(key)
                 }
             }
@@ -178,10 +197,10 @@ class MirrorDataChannel(
     private val host: MirrorHost,
 ) : AdbTransport.StreamHandler {
 
-    private val framers = HashMap<Int, ReqFramer>()
+    private val framers = java.util.concurrent.ConcurrentHashMap<Int, ReqFramer>()
 
     override fun onOpen(stream: MirrorStream) {
-        framers[stream.localId] = ReqFramer()
+        if (!stream.closed) framers[stream.localId] = ReqFramer()
         logger.log("MIRROR data stream open (local ${stream.localId})")
         host.onDataStreamOpen(stream)
     }
@@ -192,8 +211,12 @@ class MirrorDataChannel(
     }
 
     override fun onData(stream: MirrorStream, data: ByteArray) {
-        framers.getOrPut(stream.localId) { ReqFramer() }.feed(data) { type, _ ->
-            if (type == REQ_DATA_NEXT) host.onFrameRequested(stream) else stream.write(req(0x7F02, null))
+        if (stream.closed) return
+        val framer = framers.computeIfAbsent(stream.localId) { ReqFramer() }
+        synchronized(framer) {
+            framer.feed(data) { type, _ ->
+                if (type == REQ_DATA_NEXT) host.onFrameRequested(stream) else stream.write(req(0x7F02, null))
+            }
         }
     }
 

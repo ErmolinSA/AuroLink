@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Bundle
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.preference.PreferenceManager
@@ -70,7 +71,7 @@ object HeadUnitServerLauncher {
             HeadUnitServerAccessibilityService.disarm()
             Toast.makeText(
                 context,
-                "Couldn't open Android Auto Settings automatically — opening its app info instead",
+                context.getString(dev.caraalink.R.string.head_unit_settings_error),
                 Toast.LENGTH_LONG,
             ).show()
             runCatching {
@@ -98,7 +99,6 @@ object HeadUnitServerLauncher {
                 "com.google.android.projection.gearhead.companion.settings.DefaultSettingsActivity",
             ),
             context.packageManager.getLaunchIntentForPackage(ANDROID_AUTO_PACKAGE),
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$ANDROID_AUTO_PACKAGE")),
         )
         for (intent in candidates) {
             if (intent == null) continue
@@ -116,19 +116,61 @@ object HeadUnitServerLauncher {
         prefs.edit().putBoolean(PREF_VERSION_TAP_GUIDED, true).apply()
         Toast.makeText(
             context,
-            "First time only: in Android Auto's Settings, scroll to the bottom and tap " +
-                "\"Version\" 10 times to turn on developer mode, then tap this again.",
+            context.getString(dev.caraalink.R.string.head_unit_version_guide),
             Toast.LENGTH_LONG,
         ).show()
     }
 
     fun isAccessibilityServiceEnabled(context: Context): Boolean {
+        val masterEnabled = runCatching {
+            Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+        }.getOrDefault(1)
+        if (masterEnabled != 1) return false
         val expected = ComponentName(context, HeadUnitServerAccessibilityService::class.java)
         val enabled = Settings.Secure.getString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ) ?: return false
         return enabled.split(':').any { ComponentName.unflattenFromString(it) == expected }
+    }
+
+    /**
+     * Builds the most direct system Intent to our Accessibility Service:
+     * on Samsung One UI, targets `com.samsung.accessibility.installed_service`
+     * (Installed apps list directly instead of the top-level Accessibility menu),
+     * and attaches standard `:settings:fragment_args_key` / `:settings:show_fragment_args`
+     * extras so Android highlights/scrolls straight to AuroLink.
+     */
+    fun buildAccessibilitySettingsIntent(context: Context): Intent {
+        val serviceKey = "${context.packageName}/${HeadUnitServerAccessibilityService::class.java.name}"
+        val samsungProbe = Intent(SAMSUNG_INSTALLED_ACCESSIBILITY_ACTION)
+        val action = if (context.packageManager.resolveActivity(samsungProbe, 0) != null) {
+            SAMSUNG_INSTALLED_ACCESSIBILITY_ACTION
+        } else {
+            Settings.ACTION_ACCESSIBILITY_SETTINGS
+        }
+        val args = Bundle().apply {
+            putString(EXTRA_FRAGMENT_ARG_KEY, serviceKey)
+        }
+        return Intent(action).apply {
+            putExtra(EXTRA_FRAGMENT_ARG_KEY, serviceKey)
+            putExtra(EXTRA_SHOW_FRAGMENT_ARGUMENTS, args)
+        }
+    }
+
+    fun openAccessibilitySettings(context: Context) {
+        val primary = buildAccessibilitySettingsIntent(context)
+        if (runCatching { context.startActivity(primary) }.isSuccess) return
+        val serviceKey = "${context.packageName}/${HeadUnitServerAccessibilityService::class.java.name}"
+        val aospWithHighlight = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            putExtra(EXTRA_FRAGMENT_ARG_KEY, serviceKey)
+            putExtra(
+                EXTRA_SHOW_FRAGMENT_ARGUMENTS,
+                Bundle().apply { putString(EXTRA_FRAGMENT_ARG_KEY, serviceKey) },
+            )
+        }
+        if (runCatching { context.startActivity(aospWithHighlight) }.isSuccess) return
+        runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
     }
 
     /**
@@ -142,7 +184,7 @@ object HeadUnitServerLauncher {
         val manager = context.getSystemService(NotificationManager::class.java)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Android Auto", NotificationManager.IMPORTANCE_HIGH)
+                NotificationChannel(CHANNEL_ID, context.getString(dev.caraalink.R.string.tile_android_auto), NotificationManager.IMPORTANCE_HIGH)
             )
         }
         val openAa = context.packageManager.getLaunchIntentForPackage(ANDROID_AUTO_PACKAGE)
@@ -152,8 +194,8 @@ object HeadUnitServerLauncher {
         }
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(dev.caraalink.R.drawable.ic_tile_android_auto)
-            .setContentTitle("Open Android Auto to connect")
-            .setContentText("Tap to open Android Auto on your phone, then tap the car tile again")
+            .setContentTitle(context.getString(dev.caraalink.R.string.head_unit_open_aa))
+            .setContentText(context.getString(dev.caraalink.R.string.head_unit_open_aa_detail))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .apply { if (contentIntent != null) setContentIntent(contentIntent) }
@@ -163,4 +205,7 @@ object HeadUnitServerLauncher {
 
     private const val CHANNEL_ID = "aa_manual_open"
     private const val NOTIFICATION_ID = 3
+    internal const val SAMSUNG_INSTALLED_ACCESSIBILITY_ACTION = "com.samsung.accessibility.installed_service"
+    internal const val EXTRA_FRAGMENT_ARG_KEY = ":settings:fragment_args_key"
+    internal const val EXTRA_SHOW_FRAGMENT_ARGUMENTS = ":settings:show_fragment_args"
 }

@@ -39,7 +39,7 @@ import javax.net.ssl.SSLException
  * message, receive -> unwrap. Nothing above TLS is interpreted.
  */
 class AaSessionProbe(
-    private val context: Context,
+    context: Context,
     private val config: Config = Config(),
 ) {
 
@@ -79,16 +79,67 @@ class AaSessionProbe(
         private const val SHUTDOWN_ACK_TIMEOUT_MS = 1_200L
         private const val SENSOR_NIGHT_MODE = 10L
 
+        @android.annotation.SuppressLint("StaticFieldLeak") // holds applicationContext only
         @Volatile
         var active: AaSessionProbe? = null
             private set
+
+        internal fun createSocket(): Socket = Socket().apply { tcpNoDelay = true }
+
+        internal fun maxUnackedForChannel(channelId: Int): Int = when (channelId) {
+            AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO -> 10
+            AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE -> 1
+            else -> 16
+        }
+
+        /**
+         * Encodes `InputReport` (`timestamp=1`, `key_event=4 { keys=1 (repeated) {
+         * keycode=1, down=2, metastate=3, longpress=4 } }`) per aasdk `InputReport.proto`.
+         */
+        internal fun buildKeyEventReport(
+            keyCode: Int,
+            down: Boolean,
+            timestampUs: Long = System.nanoTime() / 1000,
+        ): ByteArray {
+            val key = AaProtobuf.Writer()
+                .int(1, keyCode)
+                .bool(2, down)
+                .int(3, 0)
+                .bool(4, false)
+                .build()
+            val keyEvent = AaProtobuf.Writer()
+                .message(1, key)
+                .build()
+            return AaProtobuf.Writer()
+                .varint(1, timestampUs)
+                .message(4, keyEvent)
+                .build()
+        }
+
+        /** Encodes `BluetoothPairingResponse` with the actual bonded state. */
+        internal fun buildBluetoothPairingResponse(alreadyPaired: Boolean = true): ByteArray =
+            AaProtobuf.Writer()
+                .int(1, 0)
+                .bool(2, alreadyPaired)
+                .build()
     }
 
-    private val logger = DiagnosticLogger(context, "aa-session")
+    private val context: Context = context.applicationContext
+    private val logger = DiagnosticLogger(this.context, "aa-session")
     private val running = AtomicBoolean(false)
+    val isPreview: Boolean get() = config.preview
+    /** True while this probe's worker loop is still running. */
+    val isAlive: Boolean get() = running.get()
+    /** Invoked once when the probe's worker loop exits permanently (e.g. AA Exit or exhausted retries). */
+    @Volatile
+    var onStopped: (() -> Unit)? = null
     /** Return true to replace a failed first handshake with a controlled server recovery. */
     @Volatile
     var onInitialConnectionFailure: ((Throwable) -> Boolean)? = null
+    /** Discovery configuration actually negotiated with Gearhead for the current live session. */
+    @Volatile
+    var negotiatedConfig: AaServiceDiscovery.Config? = null
+        private set
     @Volatile
     private var socket: Socket? = null
     @Volatile
@@ -103,6 +154,13 @@ class AaSessionProbe(
      */
     @Volatile
     var videoSink: ((timestampUs: Long, nal: ByteArray) -> Unit)? = null
+
+    /**
+     * Raw H.264 Annex-B sink for Direct Passthrough mode. When non-null, frames
+     * flow straight to CarbitLink without decoding via [videoSink].
+     */
+    @Volatile
+    var rawVideoSink: ((isConfig: Boolean, nal: ByteArray, isKey: Boolean) -> Unit)? = null
 
     // The phone sends SPS/PPS exactly once per session (MEDIA_MESSAGE_CODEC_CONFIG,
     // right after setup), not on every attach. A fresh MediaCodec decoder needs
@@ -127,30 +185,68 @@ class AaSessionProbe(
     @Volatile
     private var cachedKeyframe: ByteArray? = null
 
-    /** Wall-clock time of the last video DATA frame actually received -- the watchdog's stall signal. */
+    /** Monotonic elapsedRealtime of the last video DATA frame actually received -- the watchdog's stall signal. */
     @Volatile
     var lastVideoFrameAt: Long = 0L
     /** True only while an authenticated AA control/media session is active, not during reconnect backoff. */
     @Volatile
     var isConnectionActive: Boolean = false
         private set
-    // Separate from lastVideoFrameAt -- that field gets grace-period bumps
-    // at start() and at other points before any real video has ever
-    // arrived (see its own comments), so it can't by itself distinguish
-    // "still negotiating" from "was healthy, now stalled." This flips once,
-    // at the one place real video data is actually received, and never
-    // resets for this probe's lifetime -- confirmed real gap (ChatGPT
-    // review, 2026-11-04, grounded against a log where the watchdog fired
-    // mid-negotiation and restarted a session that hadn't failed, just
-    // hadn't started yet).
+    @Volatile
+    var videoFocusMode: Int = 1
+        private set
     @Volatile var hasReceivedVideo: Boolean = false
         private set
 
-    /** Like setting [videoSink] directly, but also replays cached SPS/PPS + last keyframe if we have them. */
+    /**
+     * Atomically installs [sink] and replays cached SPS/PPS + last keyframe on [mediaExecutor]
+     * so live P-frames can never race ahead of codec config and UI callers never block on MediaCodec.
+     */
     fun attachVideoSink(sink: (timestampUs: Long, nal: ByteArray) -> Unit) {
-        videoSink = sink
-        cachedCodecConfig?.let { sink(0L, it) }
-        cachedKeyframe?.let { sink(0L, it) }
+        if (!executeSafe(mediaExecutor) {
+                rawVideoSink = null
+                videoSink = sink
+                cachedCodecConfig?.let { sink(0L, it) }
+                cachedKeyframe?.let { sink(0L, it) }
+            }
+        ) {
+            rawVideoSink = null
+            videoSink = sink
+        }
+    }
+
+    /**
+     * Atomically installs [sink] for Direct H.264 Passthrough, clears any decoded
+     * [videoSink], and replays cached SPS/PPS + last IDR on [mediaExecutor].
+     */
+    fun attachRawVideoSink(sink: (isConfig: Boolean, nal: ByteArray, isKey: Boolean) -> Unit) {
+        if (!executeSafe(mediaExecutor) {
+                videoSink = null
+                rawVideoSink = sink
+                cachedCodecConfig?.let { sink(true, it, false) }
+                cachedKeyframe?.let { sink(false, it, true) }
+            }
+        ) {
+            videoSink = null
+            rawVideoSink = sink
+        }
+    }
+
+    fun detachVideoSinks() {
+        videoSink = null
+        rawVideoSink = null
+        executeSafe(mediaExecutor) {
+            videoSink = null
+            rawVideoSink = null
+        }
+    }
+
+    /** Replays cached SPS/PPS and initial IDR to [sink] on [mediaExecutor] (used on cold tcp:10920 open). */
+    fun replayCachedRawVideoTo(sink: (isConfig: Boolean, nal: ByteArray, isKey: Boolean) -> Unit) {
+        executeSafe(mediaExecutor) {
+            cachedCodecConfig?.let { sink(true, it, false) }
+            cachedKeyframe?.let { sink(false, it, true) }
+        }
     }
 
     /** True if [nal] (one or more Annex-B NAL units) contains an IDR slice (type 5). */
@@ -187,16 +283,55 @@ class AaSessionProbe(
     @Volatile
     private var audioPlayer: AaAudioPlayer? = null
 
+    @Volatile
+    private var guidancePlayer: AaPcmAudioPlayer? = null
+
+    @Volatile
+    private var systemPlayer: AaPcmAudioPlayer? = null
+
+    @Volatile
+    private var guidanceActive = false
+
+    @Volatile
+    private var audioFocusController: AaAudioFocusController? = null
+
     // AVMediaAckIndication (0x8004) flow control, confirmed from
     // mrmees/open-android-auto's protocol docs (GPL-3.0, paraphrased facts
-    // only -- field numbers/names, not their prose): every MEDIA_SETUP
-    // response here grants max_unacked=1, but nothing ever sent this ack
-    // back -- the phone tracks unacked AV frames against that limit and
-    // simply stops sending more once it's hit, with no timeout recovery.
+    // only -- field numbers/names, not their prose): each MEDIA_SETUP
+    // response grants a bounded window (10 for video, 16 for audio sinks,
+    // 1 for the microphone source), and every
+    // received media buffer is acknowledged. The phone tracks unacked AV
+    // frames against that limit and stops sending more once it is hit.
     // That's exactly the observed symptom: one audio MEDIA_CODEC_CONFIG,
     // then silence forever. `session` comes from each channel's own
     // MEDIA_START (AVChannelStartIndication) and must be echoed back.
     private val avAckSession = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+
+    private fun cacheVideoCodecConfig(config: ByteArray) {
+        cachedCodecConfig = config
+        cachedKeyframe = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isCarBluetoothPaired(): Boolean {
+        val expected = dev.caraalink.link.CarScreenInfo.bluetoothAddress ?: return false
+        if (android.os.Build.VERSION.SDK_INT >= 31 &&
+            context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter() ?: return false
+        return runCatching {
+            adapter.bondedDevices.any { it.address.equals(expected, ignoreCase = true) }
+        }.getOrDefault(false)
+    }
+
+    private fun playPhoneDirectPcm(pcm: ByteArray, after: () -> Unit) {
+        executeSafe(guidanceExecutor, after = after) {
+            getOrCreateSystemPlayer().feed(pcm)
+        }
+    }
 
     private fun sendAvAck(channel: AaTlsChannel, channelId: Int) {
         val session = avAckSession[channelId] ?: 0
@@ -231,6 +366,10 @@ class AaSessionProbe(
     // A separate thread means one falling behind can't stall the other.
     private val audioExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "AaSessionProbe-audio").apply { isDaemon = true } }
 
+    // Dedicated thread for PCM guidance/system chimes so navigation prompts are
+    // never delayed behind music AAC decoding.
+    private val guidanceExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "AaSessionProbe-guidance").apply { isDaemon = true } }
+
     /**
      * Sends one touch event on the INPUT_SOURCE channel: `InputReport{
      * timestamp=1, touch_event=3 {touch_location=1 (repeated) [{x,y,
@@ -248,10 +387,28 @@ class AaSessionProbe(
      * event (which finger went down/up/moved); [action] is a `PointerAction`:
      * DOWN=0, UP=1, MOVED=2.
      */
+    private fun executeSafe(
+        executor: java.util.concurrent.ExecutorService,
+        after: (() -> Unit)? = null,
+        task: () -> Unit,
+    ): Boolean {
+        if (executor.isShutdown) return false
+        return runCatching {
+            executor.execute {
+                try {
+                    task()
+                } finally {
+                    after?.invoke()
+                }
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     fun sendTouch(pointers: List<Triple<Int, Int, Int>>, actionIndex: Int, action: Int) {
         val channel = activeChannel ?: return
         if (pointers.isEmpty()) return
-        touchExecutor.execute {
+        executeSafe(touchExecutor) {
             val touchEventWriter = AaProtobuf.Writer()
             for ((x, y, pointerId) in pointers) {
                 val pointer = AaProtobuf.Writer().int(1, x).int(2, y).int(3, pointerId).build()
@@ -276,6 +433,19 @@ class AaSessionProbe(
         sendTouch(listOf(Triple(x, y, pointerId)), 0, action)
     }
 
+    /** Sends one hardware key press (down + up) on INPUT_SOURCE. */
+    fun sendKeyEvent(keyCode: Int) {
+        val channel = activeChannel ?: return
+        executeSafe(touchExecutor) {
+            val downReport = buildKeyEventReport(keyCode, down = true)
+            val upReport = buildKeyEventReport(keyCode, down = false)
+            runCatching {
+                channel.sendChannelSpecific(AaServiceDiscovery.CHANNEL_INPUT_SOURCE, AaFraming.MSG_INPUT_REPORT, downReport)
+                channel.sendChannelSpecific(AaServiceDiscovery.CHANNEL_INPUT_SOURCE, AaFraming.MSG_INPUT_REPORT, upReport)
+            }.onFailure { Log.w(TAG, "sendKeyEvent($keyCode) failed", it) }
+        }
+    }
+
     fun start() {
         if (!running.compareAndSet(false, true)) {
             Log.w(TAG, "start: already running")
@@ -283,46 +453,23 @@ class AaSessionProbe(
         }
         logger.log("=== AA session probe ${config.host}:${config.port}")
         Log.i(TAG, "start")
-        // CarSession's watchdog starts polling this within milliseconds of
-        // start() returning, but lastVideoFrameAt otherwise stays at its 0L
-        // default until deep into attemptOnce() (after the TLS handshake).
-        // Its first tick then reads `now - 0` -- the current epoch time,
-        // always "stale" -- and force-restarts a session that was simply
-        // still negotiating. Confirmed from a real log: a restart fired
-        // exactly on the watchdog's first 5s tick, logging a "stale" value
-        // in the trillions of ms. Seeding this at start() closes that gap;
-        // the later resets (post-handshake, per real frame) still apply.
-        lastVideoFrameAt = System.currentTimeMillis()
-        worker = Thread({ run() }, "AaSessionProbe").apply { isDaemon = true }
+        lastVideoFrameAt = SystemClock.elapsedRealtime()
+        val t = Thread({ run() }, "AaSessionProbe").apply { isDaemon = true }
+        worker = t
         active = this
-        worker!!.start()
+        t.start()
     }
 
     fun stop() {
-        val ch = activeChannel
-        draining = ch != null
         if (!running.compareAndSet(true, false)) {
-            draining = false
             return
         }
+        val ch = activeChannel
+        draining = ch != null
         logger.log("=== session probe stopped")
         if (active === this) active = null
-        // Confirmed from mrmees/open-android-auto's own protocol docs
-        // (docs/interactions/05-session-maintenance-teardown.md, GPL-3.0,
-        // facts only): a session end is supposed to be announced with
-        // ShutdownRequest BEFORE the transport closes, so the other side
-        // can clean up its own session state -- we previously just
-        // abruptly closed the raw socket every time WE decided to end a
-        // session (settings change, watchdog restart, leaving AA), with
-        // no graceful signal at all. Plausible real-world consequence,
-        // caught live via gearhead's own logcat: gearhead's developer
-        // head-unit networking component crashed with "Already connected"
-        // on a subsequent reconnect attempt -- consistent with its session
-        // tracking never having been told the previous one actually ended
-        // on purpose, only ever seeing the pipe die. Best-effort: this
-        // must not block or throw if the channel's already unusable.
-        // stop() is usually called on the main thread, where this socket write threw
-        // NetworkOnMainThreadException, so the request never went out. Tear down on a worker.
+        // Executors are shut down in run()'s finally AFTER the receive loop exits,
+        // preventing RejectedExecutionException races from late UI touches or final frames.
         Thread({
             if (ch != null) {
                 val sent = runCatching {
@@ -338,13 +485,6 @@ class AaSessionProbe(
             socket = null
             worker?.interrupt()
             worker = null
-            // Each reconnect builds a brand-new AaSessionProbe (openAndroidAuto()),
-            // each with its own executors -- without this they'd leak one idle
-            // daemon thread pool per reconnect, which during the ~every-minute
-            // drop/reconnect cycle this session is still seeing adds up fast.
-            touchExecutor.shutdownNow()
-            mediaExecutor.shutdownNow()
-            audioExecutor.shutdownNow()
         }, "AaSessionProbe-stop").apply { isDaemon = true }.start()
     }
 
@@ -424,14 +564,19 @@ class AaSessionProbe(
             touchExecutor.shutdownNow()
             mediaExecutor.shutdownNow()
             audioExecutor.shutdownNow()
+            guidanceExecutor.shutdownNow()
+            runCatching { onStopped?.invoke() }
         }
     }
 
     /** @return true if a full session ran (handshake + observation) rather than failing. */
     private fun attemptOnce(): Boolean {
+        hasReceivedVideo = false
+        videoFocusMode = 1
+        avAckSession.clear()
         return try {
             val identity = AaIdentity.load(context)
-            val s = Socket().apply {
+            val s = createSocket().apply {
                 connect(InetSocketAddress(config.host, config.port), config.connectTimeoutMs)
                 soTimeout = config.readTimeoutMs
             }
@@ -451,14 +596,18 @@ class AaSessionProbe(
             val response = readFrame(input)
             logFrame(1, response)
             val versionId = AaFraming.controlMessageId(response.payload)
-            if (versionId != AaFraming.MSG_VERSION_RESPONSE) {
-                logger.log("unexpected first reply ${AaFraming.controlMessageName(versionId ?: -1)}")
+            if (versionId != AaFraming.MSG_VERSION_RESPONSE || response.payload.size < 6) {
+                logger.log("unexpected first reply ${AaFraming.controlMessageName(versionId ?: -1)} (${response.payload.size}B)")
                 return false
             }
             val major = AaFraming.u16(response.payload, 2)
             val minor = AaFraming.u16(response.payload, 4)
-            val status = if (response.payload.size >= 8) AaFraming.u16(response.payload, 6) else -1
+            val status = if (response.payload.size >= 8) AaFraming.u16(response.payload, 6) else 0
             logger.log("VERSION_RESPONSE $major.$minor status=$status")
+            if (status != 0) {
+                logger.log("VERSION_RESPONSE rejected with status=$status")
+                return false
+            }
 
             // --- rung 2: TLS inside encapsulated-SSL control messages ---
             val engine = identity.sslContextLeafOnly.createSSLEngine(config.host, config.port).apply {
@@ -478,56 +627,32 @@ class AaSessionProbe(
             logPeer(engine)
 
             // --- rung 3: control channel is live, wait for the phone ---
-            //
-            // Direction corrected against aasdk: the *phone* sends
-            // SERVICE_DISCOVERY_REQUEST and the head unit answers with
-            // SERVICE_DISCOVERY_RESPONSE (ENCRYPTED). So there is nothing to
-            // send unprompted here -- we listen and decode.
             val channel = AaTlsChannel(engine, input, output, logger)
-            activeChannel = channel
 
-            // AUTH_COMPLETE (PLAIN) immediately after the handshake.
-            // openauto's AndroidAutoEntity::onHandshake() does exactly this:
-            //   if (cryptor_->doHandshake()) { AuthResponse{status=STATUS_SUCCESS};
-            //     controlServiceChannel_->sendAuthComplete(...); }
-            // ControlServiceChannel never *handles* AUTH_COMPLETE, so it is a
-            // head-unit -> phone step only, and it was the one we were missing.
+            // Send AUTH_COMPLETE before publishing activeChannel so touch events
+            // cannot race ahead of authentication completion.
             val authResponse = AaProtobuf.Writer()
                 .int(1, 0) // AuthResponse.status = MessageStatus::STATUS_SUCCESS
                 .build()
             logger.log("TX AUTH_COMPLETE status=0")
             channel.sendControlPlain(AaFraming.MSG_AUTH_COMPLETE, authResponse)
-            lastVideoFrameAt = System.currentTimeMillis() // grace period before the watchdog can call this stale
+            activeChannel = channel
+            lastVideoFrameAt = SystemClock.elapsedRealtime()
             isConnectionActive = true
+            val focusController = AaAudioFocusController(context) { unsolicitedState ->
+                logger.log("TX unsolicited AUDIO_FOCUS_NOTIFICATION state=$unsolicitedState")
+                executeSafe(touchExecutor) {
+                    val notification = AaProtobuf.Writer().int(1, unsolicitedState).build()
+                    runCatching { channel.sendControlEncrypted(AaFraming.MSG_AUDIO_FOCUS_NOTIFICATION, notification) }
+                        .onFailure { logger.log("unsolicited AUDIO_FOCUS_NOTIFICATION failed: $it") }
+                }
+            }.also {
+                audioFocusController = it
+                it.startMonitoring()
+            }
 
             var index = 0
-            // Confirmed from mrmees/open-android-auto's own protocol docs
-            // (docs/interactions/05-session-maintenance-teardown.md,
-            // GPL-3.0 -- paraphrased field layout only): "Either side may
-            // initiate a ping", with sample head-unit code sending periodic
-            // PingRequests proactively, not just replying to the phone's
-            // own. We previously only ever replied -- never initiated.
-            // Plausible, doc-supported explanation for the long-standing,
-            // never-fully-explained ~30s periodic AA disconnect: gearhead
-            // may expect to hear from the head unit periodically to confirm
-            // it's alive, same as the sample code's own timeout-detection
-            // pattern implies. Not confirmed to be the actual cause --
-            // worth specifically watching whether that disconnect cadence
-            // changes on the next live test.
-            // maxMessages=2000 was sized for the pre-streaming startup phase
-            // (discovery/channel-open chatter is ~10 messages) and was never
-            // meant to cap an ACTIVE streaming session -- confirmed from a
-            // real log: hitting this cap mid-stream is exactly the long-
-            // standing, never-fully-explained ~30s periodic AA disconnect.
-            // At 30fps video plus continuous audio chunks, 2000 incoming
-            // messages passes in well under a minute, so the loop was
-            // cleanly exiting (no exception, no SHUTDOWN_REQUEST -- which
-            // is why it never showed up as a real failure) and immediately
-            // reconnecting itself on a timer nobody asked for. Once a
-            // session is actually established there's no reason to cap it
-            // at all; the cap still protects the pre-streaming phase from
-            // hanging indefinitely on a wedged handshake.
-            var lastPingSentAt = System.currentTimeMillis()
+            var lastPingSentAt = SystemClock.elapsedRealtime()
             var nightSensorStarted = false
             var nightSent: Boolean? = null
             fun sendNightIfChanged() {
@@ -539,24 +664,34 @@ class AaSessionProbe(
                 runCatching { channel.sendChannelSpecific(AaServiceDiscovery.CHANNEL_SENSOR, AaFraming.MSG_SENSOR_EVENT_INDICATION, batch) }
                     .onFailure { logger.log("SENSOR_EVENT send failed: $it") }
             }
-            while ((running.get() || draining) && (everEstablished || index < config.maxMessages)) {
-                index++
-                if (System.currentTimeMillis() - lastPingSentAt > 5_000) {
-                    lastPingSentAt = System.currentTimeMillis()
-                    val ping = AaProtobuf.Writer().varint(1, lastPingSentAt * 1000).int(2, 0).build()
+            fun maybeSendProactivePing() {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastPingSentAt > 5_000) {
+                    lastPingSentAt = now
+                    val ping = AaProtobuf.Writer().varint(1, System.currentTimeMillis() * 1000).int(2, 0).build()
                     runCatching { channel.sendControlEncrypted(AaFraming.MSG_PING_REQUEST, ping) }
                         .onFailure { logger.log("proactive PING_REQUEST send failed: $it") }
                     if (nightSensorStarted) sendNightIfChanged()
                 }
-                val message = channel.receiveMessage()
+            }
+            var consecutiveIdleTimeouts = 0
+            while ((running.get() || draining) && (everEstablished || index < config.maxMessages)) {
+                index++
+                maybeSendProactivePing()
+                val message = try {
+                    channel.receiveMessage().also { consecutiveIdleTimeouts = 0 }
+                } catch (e: java.net.SocketTimeoutException) {
+                    // During videoFocusMode == 2 (NATIVE), Gearhead intentionally stops sending video frames.
+                    // Send a proactive ping and allow brief idle timeouts instead of dropping a healthy session.
+                    if (videoFocusMode == 2 && ++consecutiveIdleTimeouts <= 2 && running.get()) {
+                        maybeSendProactivePing()
+                        continue
+                    }
+                    throw e
+                }
                 if (message.channelId != AaFraming.CHANNEL_CONTROL) {
                     val chId = AaFraming.controlMessageId(message.payload)
                     val chBody = if (message.payload.size >= 2) message.payload.copyOfRange(2, message.payload.size) else ByteArray(0)
-                    // MEDIA_DATA fires once per video/audio frame -- DiagnosticLogger
-                    // does a synchronous file write per call, so logging every one of
-                    // those unconditionally was quietly throttling the decode loop.
-                    // Only log those when the sniffer toggle is on; everything else
-                    // (open/setup/focus messages) is rare enough to always log.
                     val sniffing = dev.caraalink.settings.AppSettings.verboseLogging(context)
                     if (chId != AaFraming.MSG_MEDIA_DATA || sniffing) {
                         val hex = if (sniffing) " " + dev.caraalink.diagnostics.ProtocolSniffer.hexPreview(chBody) else ""
@@ -566,42 +701,20 @@ class AaSessionProbe(
                         )
                     }
                     if (chId == AaFraming.MSG_CHANNEL_OPEN_REQUEST) {
-                        // ChannelOpenRequest{priority=1 sint32, service_id=2 int32}. We
-                        // accept every channel the phone asks for -- aasdk's per-service
-                        // handlers (e.g. SensorSourceService::sendChannelOpenResponse())
-                        // always reply ENCRYPTED, MessageType::CONTROL, msg id 8,
-                        // ChannelOpenResponse{status=0 (STATUS_SUCCESS)}, on the
-                        // service's own channel, not CONTROL.
-                        val fields = AaProtobuf.parse(chBody)
+                        val fields = runCatching { AaProtobuf.parse(chBody) }.getOrElse {
+                            logger.log("malformed CHANNEL_OPEN_REQUEST: ${it.message}")
+                            emptyList()
+                        }
                         val priority = fields.firstOrNull { it.number == 1 }?.varint
                         val serviceId = fields.firstOrNull { it.number == 2 }?.varint
                         logger.log(
                             "RX CHANNEL_OPEN_REQUEST on ${AaFraming.channelName(message.channelId)} " +
                                 "priority=$priority service_id=$serviceId",
                         )
-                        val response = AaProtobuf.Writer().int(1, 0).build() // status = STATUS_SUCCESS
-                        channel.sendChannelControl(message.channelId, AaFraming.MSG_CHANNEL_OPEN_RESPONSE, response)
+                        val channelOpenResponse = AaProtobuf.Writer().int(1, 0).build() // status = STATUS_SUCCESS
+                        channel.sendChannelControl(message.channelId, AaFraming.MSG_CHANNEL_OPEN_RESPONSE, channelOpenResponse)
                     } else if (chId == AaFraming.MSG_MEDIA_SETUP) {
-                        // Setup{type=1}. Video/audio sinks answer with
-                        // Config{status=READY(2), max_unacked,
-                        // configuration_indices=[0]} on MEDIA_MESSAGE_CONFIG
-                        // (32771); the microphone source quirkily reuses
-                        // MEDIA_MESSAGE_SETUP (32768) as its own response id
-                        // (aasdk's MediaSourceService::sendChannelSetupResponse()).
-                        //
-                        // max_unacked was hardcoded to 1 for EVERY channel,
-                        // video included -- confirmed wrong from
-                        // mrmees/open-android-auto's own docs
-                        // (docs/interactions/04-channel-lifecycle.md,
-                        // GPL-3.0, facts only): video's documented typical
-                        // value is 10 (a sliding window, pipelined), audio's
-                        // is 1 (strict lockstep). Forcing video to 1 made
-                        // every single frame wait a full ack round-trip
-                        // before the phone would send the next one, instead
-                        // of streaming several ahead -- a real, self-
-                        // inflicted throughput cap, not just decode speed or
-                        // thermal throttling.
-                        val maxUnacked = if (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO) 10 else 1
+                        val maxUnacked = maxUnackedForChannel(message.channelId)
                         val config = AaProtobuf.Writer()
                             .int(1, 2) // status = STATUS_READY
                             .int(2, maxUnacked)
@@ -614,124 +727,157 @@ class AaSessionProbe(
                         }
                         channel.sendChannelSpecific(message.channelId, responseId, config)
                         if (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO) {
-                            // VideoFocusNotification{focus=PROJECTED(1), unsolicited=false}:
-                            // openauto's VideoMediaSinkService::sendVideoFocusIndication(),
-                            // sent right after the setup response grants the phone focus
-                            // to start encoding video.
+                            videoFocusMode = 1
+                            lastVideoFrameAt = SystemClock.elapsedRealtime()
                             val focus = AaProtobuf.Writer().int(1, 1).bool(2, false).build()
                             channel.sendChannelSpecific(message.channelId, AaFraming.MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION, focus)
                         }
                     } else if (chId == AaFraming.MSG_MEDIA_VIDEO_FOCUS_REQUEST) {
-                        // VideoFocusRequest{focus_mode=2, focus_reason=3} --
-                        // phone->HU, previously unhandled (no branch at all
-                        // existed for this message id). Confirmed from
-                        // mrmees/open-android-auto's own docs
-                        // (docs/channels/video.md, GPL-3.0, facts only):
-                        // focus_mode 1=PROJECTED, 2=NATIVE (phone stops
-                        // rendering), 3=NATIVE_TRANSIENT (phone keeps
-                        // rendering, loses input), 4=PROJECTED_NO_INPUT_FOCUS;
-                        // focus_reason 1=PHONE_SCREEN_OFF, 2=LAUNCH_NATIVE,
-                        // 3=LAST_MODE, 4=USER_SELECTION. The doc's own
-                        // sequence examples and sample handler both reply by
-                        // echoing the SAME mode the phone asked for, with
-                        // unrequested=false -- not a fixed response
-                        // regardless of what was requested (that's LIVI's
-                        // shortcut, not the documented behavior).
-                        val fields = AaProtobuf.parse(chBody)
+                        val fields = runCatching { AaProtobuf.parse(chBody) }.getOrElse {
+                            logger.log("malformed VIDEO_FOCUS_REQUEST: ${it.message}")
+                            emptyList()
+                        }
                         val focusMode = fields.firstOrNull { it.number == 2 }?.varint ?: 1L
                         val focusReason = fields.firstOrNull { it.number == 3 }?.varint ?: 0L
                         logger.log("RX VIDEO_FOCUS_REQUEST on ${AaFraming.channelName(message.channelId)} " +
                             "mode=$focusMode reason=$focusReason")
+                        val previousFocusMode = videoFocusMode
+                        videoFocusMode = focusMode.toInt()
+                        if (previousFocusMode == 2 && videoFocusMode != 2) {
+                            lastVideoFrameAt = SystemClock.elapsedRealtime()
+                        }
                         val indication = AaProtobuf.Writer().int(1, focusMode.toInt()).bool(2, false).build()
                         channel.sendChannelSpecific(message.channelId, AaFraming.MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION, indication)
                     } else if (chId == AaFraming.MSG_MEDIA_START &&
                         (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO ||
-                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO)
+                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO ||
+                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO ||
+                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO)
                     ) {
-                        // AVChannelStartIndication{session=1, config=2}: the
-                        // `session` value must be echoed back in every
-                        // AVMediaAckIndication on this channel (see sendAvAck).
-                        val session = AaProtobuf.parse(chBody).firstOrNull { it.number == 1 }?.varint?.toInt() ?: 0
-                        avAckSession[message.channelId] = session
-                        logger.log("RX MEDIA_START on ${AaFraming.channelName(message.channelId)} session=$session")
+                        val mediaSession = runCatching { AaProtobuf.parse(chBody) }.getOrNull()
+                            ?.firstOrNull { it.number == 1 }?.varint?.toInt() ?: 0
+                        avAckSession[message.channelId] = mediaSession
+                        logger.log("RX MEDIA_START on ${AaFraming.channelName(message.channelId)} session=$mediaSession")
+                        if (phoneMediaAudio && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO) {
+                            val sp = getOrCreateSystemPlayer()
+                            executeSafe(guidanceExecutor) { sp.onStreamStart() }
+                        } else if (!phoneMediaAudio && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO) {
+                            val gp = getOrCreateGuidancePlayer()
+                            executeSafe(guidanceExecutor) { gp.onStreamStart() }
+                        } else if (!phoneMediaAudio && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO) {
+                            val sp = getOrCreateSystemPlayer()
+                            executeSafe(guidanceExecutor) { sp.onStreamStart() }
+                        }
+                    } else if (chId == AaFraming.MSG_MEDIA_STOP &&
+                        (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO ||
+                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO ||
+                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO)
+                    ) {
+                        logger.log("RX MEDIA_STOP on ${AaFraming.channelName(message.channelId)}")
+                        when (message.channelId) {
+                            AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO ->
+                                if (phoneMediaAudio) {
+                                    executeSafe(guidanceExecutor) { systemPlayer?.pauseAndReset() }
+                                } else {
+                                    executeSafe(audioExecutor) { audioPlayer?.pauseAndReset() }
+                                }
+                            AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO ->
+                                executeSafe(guidanceExecutor) { guidancePlayer?.pauseAndReset() }
+                            AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO ->
+                                executeSafe(guidanceExecutor) { systemPlayer?.pauseAndReset() }
+                        }
                     } else if (chId == AaFraming.MSG_MEDIA_DATA && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO) {
-                        // handleMediaWithTimestampIndication(): payload is an
-                        // 8-byte big-endian Timestamp (microseconds) followed
-                        // by the raw H.264 Annex-B bytes.
                         if (chBody.size > 8) {
                             var ts = 0L
                             for (i in 0 until 8) ts = (ts shl 8) or (chBody[i].toLong() and 0xFF)
                             val frame = chBody.copyOfRange(8, chBody.size)
-                            if (containsIdr(frame)) cachedKeyframe = frame
-                            lastVideoFrameAt = System.currentTimeMillis()
+                            val isKey = containsIdr(frame)
+                            if (isKey) cachedKeyframe = frame
+                            lastVideoFrameAt = SystemClock.elapsedRealtime()
                             hasReceivedVideo = true
-                            mediaExecutor.execute { videoSink?.invoke(ts, frame) }
+                            executeSafe(mediaExecutor, task = {
+                                val raw = rawVideoSink
+                                if (raw != null) raw(false, frame, isKey) else videoSink?.invoke(ts, frame)
+                            }, after = { sendAvAck(channel, message.channelId) })
+                        } else {
+                            sendAvAck(channel, message.channelId)
                         }
-                        // Flow control (AVMediaAckIndication, 0x8004): our own
-                        // MEDIA_SETUP response above grants max_unacked=1, so
-                        // without acking every single frame the phone stalls
-                        // after exactly one -- confirmed from a real exported
-                        // log. Ack immediately on receipt rather than waiting
-                        // for decode, so a slow/dropped decode doesn't also
-                        // stall the phone's own send side.
-                        sendAvAck(channel, message.channelId)
                     } else if (chId == AaFraming.MSG_MEDIA_CODEC_CONFIG && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO) {
-                        // SPS/PPS, no timestamp prefix (unlike MEDIA_MESSAGE_DATA) --
-                        // feed as-is, timestamp 0, ahead of the IDR frame that follows it.
                         logger.log("RX MEDIA_CODEC_CONFIG on MEDIA_SINK_VIDEO (${chBody.size}B)")
                         if (chBody.isNotEmpty()) {
-                            cachedCodecConfig = chBody
-                            mediaExecutor.execute { videoSink?.invoke(0L, chBody) }
+                            cacheVideoCodecConfig(chBody)
+                            executeSafe(mediaExecutor, task = {
+                                val raw = rawVideoSink
+                                if (raw != null) raw(true, chBody, false) else videoSink?.invoke(0L, chBody)
+                            }, after = { sendAvAck(channel, message.channelId) })
+                        } else {
+                            sendAvAck(channel, message.channelId)
                         }
-                        sendAvAck(channel, message.channelId)
                     } else if (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO &&
                         (chId == AaFraming.MSG_MEDIA_CODEC_CONFIG || chId == AaFraming.MSG_MEDIA_DATA)
                     ) {
-                        // Symmetric to video: AAC-LC codec config (csd-0) once,
-                        // then timestamped frames. Without this the audio channel
-                        // negotiates and streams fine but is silently discarded --
-                        // which is the actual reason AA audio wasn't playing, not
-                        // Bluetooth routing.
+                        var acknowledgeInline = true
                         if (phoneMediaAudio) {
-                            // Only PCM system sounds arrive here (music plays on the phone). Ack and drop.
+                            if (chId == AaFraming.MSG_MEDIA_DATA && chBody.size > 8) {
+                                val pcm = chBody.copyOfRange(8, chBody.size)
+                                acknowledgeInline = false
+                                playPhoneDirectPcm(pcm) { sendAvAck(channel, message.channelId) }
+                            }
                         } else if (chId == AaFraming.MSG_MEDIA_CODEC_CONFIG) {
                             logger.log("RX MEDIA_CODEC_CONFIG on MEDIA_SINK_MEDIA_AUDIO (${chBody.size}B)")
                             if (chBody.isNotEmpty()) {
-                                // Reuse the existing player (setCodecConfig() no-ops if
-                                // the bytes are unchanged) instead of always tearing down
-                                // and recreating -- a codec-config message mid-stream
-                                // (e.g. a voice prompt's own short-lived config arriving
-                                // while music was already playing) was silently killing
-                                // whatever was already playing and never resuming it,
-                                // since music doesn't resend its own config afterward.
                                 val player = audioPlayer
-                                    ?: AaAudioPlayer(context, sampleRate = 48_000, channelCount = 2, preview = config.preview).also { audioPlayer = it }
-                                audioExecutor.execute { player.setCodecConfig(chBody) }
+                                    ?: AaAudioPlayer(context, sampleRate = 48_000, channelCount = 2, preview = config.preview).also {
+                                        if (guidanceActive) it.setDucked(true)
+                                        audioPlayer = it
+                                    }
+                                acknowledgeInline = false
+                                executeSafe(audioExecutor, task = { player.setCodecConfig(chBody) },
+                                    after = { sendAvAck(channel, message.channelId) })
                             }
                         } else if (chBody.size > 8) {
-                            val pcm = chBody.copyOfRange(8, chBody.size)
-                            audioExecutor.execute { audioPlayer?.feed(pcm) }
+                            val compressedAudio = chBody.copyOfRange(8, chBody.size)
+                            acknowledgeInline = false
+                            executeSafe(audioExecutor, task = { audioPlayer?.feed(compressedAudio) },
+                                after = { sendAvAck(channel, message.channelId) })
                         }
-                        // Audio's own MEDIA_SETUP grants max_unacked=1 same as
-                        // video -- the phone sends exactly one buffer then
-                        // waits forever for this ack, which is the confirmed
-                        // root cause of "no music, ever" (not a routing or
-                        // AudioTrack-timing bug after all).
-                        sendAvAck(channel, message.channelId)
+                        if (acknowledgeInline) sendAvAck(channel, message.channelId)
+                    } else if ((message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO ||
+                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO) &&
+                        (chId == AaFraming.MSG_MEDIA_CODEC_CONFIG || chId == AaFraming.MSG_MEDIA_DATA)
+                    ) {
+                        var acknowledgeInline = true
+                        if (!phoneMediaAudio && chId == AaFraming.MSG_MEDIA_DATA && chBody.size > 8) {
+                            val pcm = chBody.copyOfRange(8, chBody.size)
+                            val player = if (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO) {
+                                getOrCreateGuidancePlayer()
+                            } else {
+                                getOrCreateSystemPlayer()
+                            }
+                            acknowledgeInline = false
+                            executeSafe(guidanceExecutor, task = { player.feed(pcm) },
+                                after = { sendAvAck(channel, message.channelId) })
+                        }
+                        if (acknowledgeInline) sendAvAck(channel, message.channelId)
+                    } else if (message.channelId == AaServiceDiscovery.CHANNEL_BLUETOOTH &&
+                        chId == AaFraming.MSG_BLUETOOTH_PAIRING_REQUEST
+                    ) {
+                        val paired = isCarBluetoothPaired()
+                        logger.log("RX BLUETOOTH_PAIRING_REQUEST -> replying already_paired=$paired")
+                        channel.sendChannelSpecific(
+                            message.channelId,
+                            AaFraming.MSG_BLUETOOTH_PAIRING_RESPONSE,
+                            buildBluetoothPairingResponse(paired),
+                        )
                     } else if (chId == AaFraming.MSG_MEDIA_MICROPHONE_REQUEST &&
                         message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE
                     ) {
-                        // MicrophoneRequest{open=1 bool}. Reply MicrophoneResponse{status=1,
-                        // session_id=2} on the SAME id (aasdk quirk, see AaFraming), then
-                        // start/stop capture -- openauto's onMediaSourceOpenRequest()/
-                        // onMediaSourceOpenSuccess() flow.
-                        val open = AaProtobuf.parse(chBody).firstOrNull { it.number == 1 }?.varint == 1L
+                        val open = runCatching { AaProtobuf.parse(chBody) }.getOrNull()
+                            ?.firstOrNull { it.number == 1 }?.varint == 1L
                         logger.log("RX MICROPHONE_REQUEST open=$open")
-                        val response = AaProtobuf.Writer().int(1, 0).int(2, 0).build() // status=SUCCESS, session_id=0
-                        channel.sendChannelSpecific(message.channelId, AaFraming.MSG_MEDIA_MICROPHONE_REQUEST, response)
-                        if (open) {
+                        val micStatus = if (open) {
                             micCapture?.stop()
-                            micCapture = AaMicCapture(context) { pcm ->
+                            val capture = AaMicCapture(context) { pcm ->
                                 val payload = ByteArray(8 + pcm.size)
                                 var ts = System.nanoTime() / 1000
                                 for (i in 7 downTo 0) { payload[i] = (ts and 0xFF).toByte(); ts = ts shr 8 }
@@ -739,41 +885,34 @@ class AaSessionProbe(
                                 runCatching {
                                     channel.sendChannelSpecific(message.channelId, AaFraming.MSG_MEDIA_DATA, payload)
                                 }
-                            }.also { it.start() }
+                            }
+                            if (capture.start()) {
+                                micCapture = capture
+                                0 // STATUS_SUCCESS
+                            } else {
+                                micCapture = null
+                                logger.log("MICROPHONE_REQUEST rejected: microphone capture failed or permission denied")
+                                -1 // STATUS_UNSOLICITED_MESSAGE / error
+                            }
                         } else {
                             micCapture?.stop()
                             micCapture = null
+                            0
                         }
+                        val microphoneResponse = AaProtobuf.Writer().int(1, micStatus).int(2, 0).build()
+                        channel.sendChannelSpecific(message.channelId, AaFraming.MSG_MEDIA_MICROPHONE_REQUEST, microphoneResponse)
                     } else if (chId == AaFraming.MSG_INPUT_BINDING_REQUEST && message.channelId == AaServiceDiscovery.CHANNEL_INPUT_SOURCE) {
-                        // Key binding for steering-wheel buttons; openauto answers BindingResponse{status=OK(0)}.
                         logger.log("RX INPUT_BINDING_REQUEST -> OK")
                         channel.sendChannelSpecific(message.channelId, AaFraming.MSG_INPUT_BINDING_RESPONSE, AaProtobuf.Writer().int(1, 0).build())
                     } else if (chId == AaFraming.MSG_SENSOR_REQUEST && message.channelId == AaServiceDiscovery.CHANNEL_SENSOR) {
-                        // SensorRequest{type=1, min_update_period=2}. Reply
-                        // SensorStartResponseMessage{status=0} on
-                        // SENSOR_MESSAGE_RESPONSE (32770).
-                        val fields = AaProtobuf.parse(chBody)
+                        val fields = runCatching { AaProtobuf.parse(chBody) }.getOrElse {
+                            logger.log("malformed SENSOR_REQUEST: ${it.message}")
+                            emptyList()
+                        }
                         val sensorType = fields.firstOrNull { it.number == 1 }?.varint
                         logger.log("RX SENSOR_MESSAGE_REQUEST on SENSOR type=$sensorType")
-                        val response = AaProtobuf.Writer().int(1, 0).build() // status = STATUS_SUCCESS
-                        channel.sendChannelSpecific(message.channelId, AaFraming.MSG_SENSOR_RESPONSE, response)
-                        // We ack the subscription but CarbitLink's own wire
-                        // protocol carries no real speed/gear/parking-brake
-                        // data to source an actual driving-status reading
-                        // from -- and we were never sending ANY DrivingStatus
-                        // event at all after acking. Confirmed from the
-                        // owner's live report: AA was *always* in its driving-
-                        // restricted UI mode, never "parked" -- consistent
-                        // with AA failing safe to "assume driving" when a
-                        // subscribed sensor never actually reports in
-                        // (mrmees/open-android-auto's docs/channels/sensor.md,
-                        // GPL-3.0, facts only: SensorEventIndication=32771,
-                        // DrivingStatus is field 13 of that message, status is
-                        // a bitmask where 0=UNRESTRICTED). Push one
-                        // UNRESTRICTED event right after acking the
-                        // subscription -- not a real sensor reading, just the
-                        // one value that stops AA defaulting to fully
-                        // restricted with nothing ever telling it otherwise.
+                        val sensorResponse = AaProtobuf.Writer().int(1, 0).build() // status = STATUS_SUCCESS
+                        channel.sendChannelSpecific(message.channelId, AaFraming.MSG_SENSOR_RESPONSE, sensorResponse)
                         if (sensorType == AaServiceDiscovery.SENSOR_DRIVING_STATUS_DATA.toLong()) {
                             val drivingStatus = AaProtobuf.Writer().int(1, 0).build() // status = UNRESTRICTED
                             val event = AaProtobuf.Writer()
@@ -789,6 +928,10 @@ class AaSessionProbe(
                     }
                     continue
                 }
+                if (message.payload.size < 2) {
+                    logger.log("ignoring empty/short control message (${message.payload.size}B)")
+                    continue
+                }
                 val id = AaFraming.controlMessageId(message.payload)
                 val body = message.payload.copyOfRange(2, message.payload.size)
                 logger.log("MESSAGE ${AaFraming.controlMessageName(id ?: -1)} (${body.size}B, ${message.frames} frame(s))")
@@ -799,27 +942,17 @@ class AaSessionProbe(
                         logger.log("rung 3 reached -- phone asked for service discovery")
                         everEstablished = true
                         val discoveryConfig = AaServiceDiscovery.configFromSettings(context, preview = config.preview)
+                        negotiatedConfig = discoveryConfig
                         phoneMediaAudio = discoveryConfig.phoneMediaAudio
-                        val response = AaServiceDiscovery.build(discoveryConfig)
-                        logger.log("TX SERVICE_DISCOVERY_RESPONSE ${response.size}B (${AaServiceDiscovery.describe(discoveryConfig)})")
-                        logger.logBytes("TXBODY", response, response.size)
-                        channel.sendControlEncrypted(AaFraming.MSG_SERVICE_DISCOVERY_RESPONSE, response)
+                        val discoveryResponse = AaServiceDiscovery.build(discoveryConfig)
+                        logger.log("TX SERVICE_DISCOVERY_RESPONSE ${discoveryResponse.size}B (${AaServiceDiscovery.describe(discoveryConfig)})")
+                        logger.logBytes("TXBODY", discoveryResponse, discoveryResponse.size)
+                        channel.sendControlEncrypted(AaFraming.MSG_SERVICE_DISCOVERY_RESPONSE, discoveryResponse)
                     }
                     AaFraming.MSG_PING_REQUEST -> channel.sendControlEncrypted(AaFraming.MSG_PING_RESPONSE, body)
                     AaFraming.MSG_SHUTDOWN_REQUEST -> {
-                        // Confirmed from mrmees/open-android-auto's own protocol
-                        // docs (interactions/05-session-maintenance-teardown.md,
-                        // GPL-3.0 -- paraphrased, not copied): a dedicated
-                        // shutdown handshake exists separate from a plain
-                        // connection drop, with a reason field distinguishing
-                        // "user tapped Exit" from other causes. We previously
-                        // didn't handle this message at all, so every exit --
-                        // including a deliberate one via AA's own exit control --
-                        // looked identical to a dropped link to run()'s
-                        // auto-reconnect loop, which just reconnected right back
-                        // (the actual reason "AA's exit button doesn't work").
-                        // Acknowledge, then stop for real instead of reconnecting.
-                        val reason = AaProtobuf.parse(body).firstOrNull { it.number == 1 }?.varint
+                        val reason = runCatching { AaProtobuf.parse(body) }.getOrNull()
+                            ?.firstOrNull { it.number == 1 }?.varint
                         logger.log("RX SHUTDOWN_REQUEST reason=$reason -- acking and ending session (no auto-reconnect)")
                         channel.sendControlEncrypted(AaFraming.MSG_SHUTDOWN_RESPONSE, ByteArray(0))
                         running.set(false)
@@ -830,19 +963,16 @@ class AaSessionProbe(
                         shutdownAcked.countDown()
                     }
                     AaFraming.MSG_AUDIO_FOCUS_REQUEST -> {
-                        // AudioFocusRequest.audio_focus_type = 1 (AUDIO_FOCUS_RELEASE = 4).
-                        // openauto's AndroidAutoEntity::onAudioFocusRequest(): release -> LOSS(3),
-                        // anything else -> GAIN(1). AudioFocusNotification.focus_state = 1.
-                        val requestType = AaProtobuf.parse(body).firstOrNull { it.number == 1 }?.varint
-                        val focusState = if (requestType == 4L) 3 else 1
+                        val requestType = runCatching { AaProtobuf.parse(body) }.getOrNull()
+                            ?.firstOrNull { it.number == 1 }?.varint?.toInt() ?: AaAudioFocusController.REQ_GAIN
+                        val focusState = focusController.handleRequest(requestType)
                         logger.log("RX AUDIO_FOCUS_REQUEST type=$requestType -> focus_state=$focusState")
                         val notification = AaProtobuf.Writer().int(1, focusState).build()
                         channel.sendControlEncrypted(AaFraming.MSG_AUDIO_FOCUS_NOTIFICATION, notification)
                     }
                     AaFraming.MSG_NAV_FOCUS_REQUEST -> {
-                        // Unanswered, AA gives nav focus back to the car after 15 s and Maps ends the trip.
-                        // openauto and libheadunit always grant PROJECTED (2).
-                        val requestType = AaProtobuf.parse(body).firstOrNull { it.number == 1 }?.varint
+                        val requestType = runCatching { AaProtobuf.parse(body) }.getOrNull()
+                            ?.firstOrNull { it.number == 1 }?.varint
                         logger.log("RX NAV_FOCUS_REQUEST type=$requestType -> granting projected")
                         channel.sendControlEncrypted(AaFraming.MSG_NAV_FOCUS_NOTIFICATION, AaProtobuf.Writer().int(1, 2).build())
                     }
@@ -865,16 +995,52 @@ class AaSessionProbe(
         } finally {
             isConnectionActive = false
             activeChannel = null
+            negotiatedConfig = null
+            guidanceActive = false
             cachedCodecConfig = null
             cachedKeyframe = null
+            hasReceivedVideo = false
+            videoFocusMode = 1
+            avAckSession.clear()
+            audioFocusController?.stop()
+            audioFocusController = null
             micCapture?.stop()
             micCapture = null
+            guidancePlayer?.stop()
+            guidancePlayer = null
+            systemPlayer?.stop()
+            systemPlayer = null
+            audioPlayer?.setDucked(false)
             audioPlayer?.stop()
             audioPlayer = null
             runCatching { socket?.close() }
             socket = null
         }
     }
+
+    private fun getOrCreateGuidancePlayer(): AaPcmAudioPlayer =
+        guidancePlayer ?: AaPcmAudioPlayer(
+            context = context,
+            sampleRate = 16_000,
+            channelCount = 1,
+            usage = android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
+            contentType = android.media.AudioAttributes.CONTENT_TYPE_SPEECH,
+            preview = config.preview,
+            onPlaybackActiveChanged = { active ->
+                guidanceActive = active
+                executeSafe(audioExecutor) { audioPlayer?.setDucked(active) }
+            },
+        ).also { guidancePlayer = it }
+
+    private fun getOrCreateSystemPlayer(): AaPcmAudioPlayer =
+        systemPlayer ?: AaPcmAudioPlayer(
+            context = context,
+            sampleRate = 16_000,
+            channelCount = 1,
+            usage = android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+            contentType = android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION,
+            preview = config.preview,
+        ).also { systemPlayer = it }
 
     /**
      * Drives [SSLEngine] over AA frames. Each `wrap()` output becomes the body
@@ -903,18 +1069,29 @@ class AaSessionProbe(
             output.flush()
         }
 
-        /** Next encapsulated-SSL record body, skipping anything else. */
+        /** Next encapsulated-SSL record body (reassembling fragmented AA frames if split), skipping anything else. */
         fun nextRecord(): ByteArray {
             while (true) {
-                val frame = readFrame(input)
-                val id = AaFraming.controlMessageId(frame.payload)
+                val first = readFrame(input)
+                val id = AaFraming.controlMessageId(first.payload)
                 if (id == AaFraming.MSG_ENCAPSULATED_SSL) {
-                    val record = frame.payload.copyOfRange(2, frame.payload.size)
+                    val out = java.io.ByteArrayOutputStream()
+                    out.write(first.payload, 2, first.payload.size - 2)
+                    var last = first.isLast
+                    var frames = 1
+                    while (!last && frames++ < 64) {
+                        val cont = readFrame(input)
+                        if (cont.channelId == first.channelId) {
+                            out.write(cont.payload)
+                            last = cont.isLast
+                        }
+                    }
+                    val record = out.toByteArray()
                     logger.log("RX ENCAPSULATED_SSL (${record.size}B)")
                     return record
                 }
                 logger.log("skipping ${AaFraming.controlMessageName(id ?: -1)} during handshake")
-                logFrame(-1, frame)
+                logFrame(-1, first)
             }
         }
 
@@ -989,45 +1166,6 @@ class AaSessionProbe(
                 1, 2, 3 -> logger.log("  icon field ${f.number} (${f.bytes?.size ?: 0}B)")
             }
         }
-    }
-
-    /** ServiceDiscoveryResponse.proto: field 1 = repeated service.Service. */
-    private fun decodeServiceDiscovery(body: ByteArray) {
-        val fields = runCatching { AaProtobuf.parse(body) }.getOrElse {
-            logger.log("  could not parse discovery response: ${it.message}")
-            return
-        }
-        logger.log("SERVICE_DISCOVERY_RESPONSE ${body.size}B, ${fields.count { it.number == 1 }} channel(s)")
-        for (f in fields) {
-            if (f.number != 1 || f.bytes == null) continue
-            val channel = runCatching { AaProtobuf.parse(f.bytes) }.getOrNull() ?: continue
-            val id = channel.firstOrNull { it.number == 1 }?.varint ?: -1
-            val kinds = channel.filter { it.number in 2..14 }
-                .joinToString(",") { serviceName(it.number.toInt()) }
-            logger.log("  channel id=$id other_fields=[$kinds]")
-        }
-        val displayName = fields.firstOrNull { it.number == 14 }?.let { AaProtobuf.utf8(it) }
-        if (!displayName.isNullOrBlank()) logger.log("  display_name=$displayName")
-        logger.log("rung 3 reached -- channel list above")
-        Log.i(TAG, "service discovery decoded")
-    }
-
-    /** aap_protobuf/service/Service.proto field numbers. */
-    private fun serviceName(field: Int): String = when (field) {
-        2 -> "sensor_source"
-        3 -> "media_sink"
-        4 -> "input_source"
-        5 -> "media_source"
-        6 -> "bluetooth"
-        7 -> "radio"
-        8 -> "navigation_status"
-        9 -> "media_playback"
-        10 -> "phone_status"
-        11 -> "media_browser"
-        12 -> "vendor_extension"
-        13 -> "generic_notification"
-        14 -> "wifi_projection"
-        else -> "field$field"
     }
 
     private fun logPeer(engine: SSLEngine) {

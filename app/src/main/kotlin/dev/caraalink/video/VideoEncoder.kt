@@ -9,5 +9,6 @@ interface VideoEncoder {
     val inputSurface: Surface
     fun start()
     fun requestKeyFrame()
+    fun setBitrate(bps: Int)
     fun release()
 }

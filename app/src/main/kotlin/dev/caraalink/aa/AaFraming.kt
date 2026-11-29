@@ -28,6 +28,10 @@ object AaFraming {
     const val CHANNEL_SENSOR = 1
     const val CHANNEL_MEDIA_SINK = 2
     const val CHANNEL_MEDIA_SINK_VIDEO = 3
+    const val CHANNEL_MEDIA_SINK_MEDIA_AUDIO = 4
+    const val CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO = 5
+    const val CHANNEL_MEDIA_SINK_SYSTEM_AUDIO = 6
+    const val CHANNEL_BLUETOOTH = 7
     const val CHANNEL_INPUT_SOURCE = 8
 
     // FrameType.hpp
@@ -92,6 +96,10 @@ object AaFraming {
     const val MSG_INPUT_BINDING_REQUEST = 32770
     const val MSG_INPUT_BINDING_RESPONSE = 32771
 
+    // BluetoothMessageId.proto (bluetooth channel 7)
+    const val MSG_BLUETOOTH_PAIRING_REQUEST = 32769
+    const val MSG_BLUETOOTH_PAIRING_RESPONSE = 32770
+
     /** include/aasdk/Version.hpp — what aasdk advertises to the gearhead. */
     const val PROTOCOL_MAJOR = 1
     const val PROTOCOL_MINOR = 6
@@ -119,6 +127,7 @@ object AaFraming {
         payload: ByteArray,
         totalSize: Int = payload.size,
     ): ByteArray {
+        require(payload.size <= 0xFFFF) { "AA frame payload exceeds uint16 length: ${payload.size}" }
         val sizeField = if (frameType == FRAME_FIRST) 6 else 2
         val out = ByteArray(2 + sizeField + payload.size)
         out[0] = channelId.toByte()
@@ -183,6 +192,10 @@ object AaFraming {
         CHANNEL_SENSOR -> "SENSOR"
         CHANNEL_MEDIA_SINK -> "MEDIA_SINK"
         CHANNEL_MEDIA_SINK_VIDEO -> "MEDIA_SINK_VIDEO"
+        CHANNEL_MEDIA_SINK_MEDIA_AUDIO -> "MEDIA_SINK_MEDIA_AUDIO"
+        CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO -> "MEDIA_SINK_GUIDANCE_AUDIO"
+        CHANNEL_MEDIA_SINK_SYSTEM_AUDIO -> "MEDIA_SINK_SYSTEM_AUDIO"
+        CHANNEL_BLUETOOTH -> "BLUETOOTH"
         CHANNEL_INPUT_SOURCE -> "INPUT_SOURCE"
         else -> "ch$id"
     }
@@ -206,11 +219,10 @@ object AaFraming {
         MSG_MEDIA_DATA -> "MEDIA_DATA"
         MSG_MEDIA_SETUP -> "MEDIA_SETUP"
         MSG_MEDIA_START -> "MEDIA_START/SENSOR_REQUEST" // same numeric id, different channel namespace
-        MSG_MEDIA_STOP -> "MEDIA_STOP"
+        MSG_MEDIA_STOP -> "MEDIA_STOP/SENSOR_RESPONSE"
         MSG_MEDIA_CONFIG -> "MEDIA_CONFIG"
         MSG_MEDIA_VIDEO_FOCUS_REQUEST -> "MEDIA_VIDEO_FOCUS_REQUEST"
         MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION -> "MEDIA_VIDEO_FOCUS_NOTIFICATION"
-        MSG_SENSOR_RESPONSE -> "SENSOR_RESPONSE"
         MSG_AV_MEDIA_ACK -> "AV_MEDIA_ACK"
         else -> "msg#$id"
     }

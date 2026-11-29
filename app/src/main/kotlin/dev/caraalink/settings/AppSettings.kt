@@ -5,18 +5,29 @@ import androidx.preference.PreferenceManager
 
 /**
  * Typed reads over the preferences declared in res/xml/root_preferences.xml.
- * Nothing in the capture/protocol pipeline consumes these yet — they're wired
- * up as that code lands (see claude/roadmap.md Phase 2/3). Keys here must
- * stay in sync with root_preferences.xml.
+ * Keys here must stay in sync with root_preferences.xml.
  */
 object AppSettings {
 
     enum class ResolutionMode { AUTO, CUSTOM }
-    enum class UsbRoleOverride { AUTO, FORCE_ACCESSORY, FORCE_HOST }
     enum class AaAudioRoute { BT_PREFERRED, DEVICE_ONLY, PHONE_DIRECT }
     enum class CarOrientation { AUTO, LANDSCAPE, PORTRAIT }
     enum class AaFillMode { FIT, FILL }
     enum class UpdateChannel { STABLE, DEV }
+    enum class CarBodyColor(val key: String, val swatchHex: String) {
+        GRAPHITE("graphite", "#646B75"),
+        BLACK("black", "#1B1E24"),
+        WHITE("white", "#E8ECF0"),
+        SILVER("silver", "#B8C0CA"),
+        GREEN("green", "#1F6E5D"),
+        BLUE("blue", "#1F4484"),
+        RED("red", "#9B1C24");
+
+        companion object {
+            fun fromKey(key: String?): CarBodyColor =
+                values().firstOrNull { it.key == key } ?: GRAPHITE
+        }
+    }
 
     private fun prefs(context: Context) =
         PreferenceManager.getDefaultSharedPreferences(context)
@@ -31,7 +42,7 @@ object AppSettings {
     fun customResolution(context: Context): Pair<Int, Int>? {
         val w = prefs(context).getString("video_resolution_custom_width", null)?.toIntOrNull()
         val h = prefs(context).getString("video_resolution_custom_height", null)?.toIntOrNull()
-        return if (w != null && h != null) w to h else null
+        return if (w != null && h != null && w in 320..4096 && h in 240..4096) w to h else null
     }
 
     /**
@@ -50,19 +61,11 @@ object AppSettings {
         }
 
     fun frameRate(context: Context): Int =
-        prefs(context).getString("video_frame_rate", "30")?.toIntOrNull() ?: 30
+        prefs(context).getString("video_frame_rate", "60")?.toIntOrNull() ?: 60
 
     fun videoBitrateKbps(context: Context): Int =
-        prefs(context).getString("video_bitrate_kbps", "6000")?.toIntOrNull() ?: 6000
+        (prefs(context).getString("video_bitrate_kbps", "6000")?.toIntOrNull() ?: 6000).coerceIn(800, 25_000)
 
-    /**
-     * Auto-detect replicates the exact formula CarDisplay.attach() already
-     * uses for the car's own virtual display -- scaled off the video's own
-     * [width]x[height], not the phone's screen density (that sized the car
-     * home screen correctly; the phone's own density has nothing to do with
-     * how big things render on the car's panel). Manual is a straight AA
-     * `density` value.
-     */
     fun videoDpi(context: Context, width: Int, height: Int): Int {
         if (videoDpiAuto(context)) {
             return (minOf(width, height) / 720f * 213).toInt().coerceIn(120, 320)
@@ -74,13 +77,7 @@ object AppSettings {
     fun videoDpiAuto(context: Context): Boolean = prefs(context).getBoolean("video_dpi_auto", true)
 
     fun manualVideoDpi(context: Context): Int =
-        prefs(context).getString("video_dpi_manual", "160")?.toIntOrNull() ?: 160
-
-    fun audioSampleRateHz(context: Context): Int =
-        prefs(context).getString("audio_sample_rate", "48000")?.toIntOrNull() ?: 48000
-
-    fun audioStereo(context: Context): Boolean =
-        prefs(context).getBoolean("audio_stereo", true)
+        (prefs(context).getString("video_dpi_manual", "160")?.toIntOrNull() ?: 160).coerceIn(80, 640)
 
     /**
      * Read by `CarSession.openAndroidAuto()` when the AA tile is tapped and
@@ -96,19 +93,26 @@ object AppSettings {
     fun autoReconnectUsb(context: Context): Boolean =
         prefs(context).getBoolean("auto_reconnect_usb", true)
 
-    /** Debug-only. USB role is CONFIRMED (phone = accessory) — see claude/roadmap.md. */
-    fun usbRoleOverride(context: Context): UsbRoleOverride =
-        when (prefs(context).getString("usb_role_override", "auto")) {
-            "accessory" -> UsbRoleOverride.FORCE_ACCESSORY
-            "host" -> UsbRoleOverride.FORCE_HOST
-            else -> UsbRoleOverride.AUTO
-        }
+    fun debugMode(context: Context): Boolean =
+        prefs(context).getBoolean("debug_mode", true)
+
+    fun setDebugMode(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("debug_mode", enabled).apply()
+    }
 
     fun verboseLogging(context: Context): Boolean =
         prefs(context).getBoolean("debug_verbose_logging", false)
 
+    fun setVerboseLogging(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("debug_verbose_logging", enabled).apply()
+    }
+
     fun debugOverlay(context: Context): Boolean =
         prefs(context).getBoolean("debug_overlay", false)
+
+    fun setDebugOverlay(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("debug_overlay", enabled).apply()
+    }
 
     fun autoSaveCrashLog(context: Context): Boolean =
         prefs(context).getBoolean("auto_save_crash_log", true)
@@ -117,16 +121,20 @@ object AppSettings {
      * When on (default), `AaServiceDiscovery.configFromSettings()` computes
      * `width_margin`/`height_margin` automatically from the car's real
      * reported screen size (CarScreenInfo) vs. the chosen AA resolution's
-     * aspect ratio, instead of leaving it at 0 (plain letterbox/pillarbox)
-     * or requiring a manually-typed debug value. The per-side-vs-total
-     * semantics of the wire field are still unconfirmed (claude/roadmap.md)
-     * -- turn this off if a live test shows the crop going the wrong way.
+     * aspect ratio, instead of leaving it at 0 (plain letterbox/pillarbox).
+     * Margins are total pixels per axis and are split evenly on both sides.
      */
     fun aaAutoCrop(context: Context): Boolean =
         prefs(context).getBoolean("aa_auto_crop", true)
 
     fun aaAutoLaunch(context: Context): Boolean =
-        prefs(context).getBoolean("aa_auto_launch", false)
+        prefs(context).getBoolean("aa_auto_launch", true)
+
+    fun aaTransparentMode(context: Context): Boolean =
+        prefs(context).getBoolean("aa_transparent_mode", true)
+
+    fun aaDirectH264(context: Context): Boolean =
+        prefs(context).getBoolean("aa_direct_h264", true)
 
     /**
      * Separate from Custom resolution (which is an exact owner-typed WxH):
@@ -166,4 +174,11 @@ object AppSettings {
 
     fun updateAutoCheck(context: Context): Boolean =
         prefs(context).getBoolean("update_auto_check", true)
+
+    fun carBodyColor(context: Context): CarBodyColor =
+        CarBodyColor.fromKey(prefs(context).getString("car_body_color", CarBodyColor.GRAPHITE.key))
+
+    fun setCarBodyColor(context: Context, color: CarBodyColor) {
+        prefs(context).edit().putString("car_body_color", color.key).apply()
+    }
 }

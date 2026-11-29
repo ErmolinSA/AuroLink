@@ -9,7 +9,9 @@ import android.util.TypedValue
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.caraalink.connection.ConnectionSnapshot
+import dev.caraalink.R
 import dev.caraalink.connection.ConnectionStateHolder
+import dev.caraalink.connection.localizedName
 
 /**
  * Live view of [ConnectionStateHolder] — phase, accessory identity, byte
@@ -17,6 +19,11 @@ import dev.caraalink.connection.ConnectionStateHolder
  * actually plugged into the car, instead of pulling adb logcat.
  */
 class ConnectionDiagnosticsActivity : Activity() {
+
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(dev.caraalink.RussianLocale.wrap(newBase))
+        dev.caraalink.RussianLocale.applyToActivity(this)
+    }
 
     private lateinit var statusView: TextView
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -38,7 +45,7 @@ class ConnectionDiagnosticsActivity : Activity() {
             setPadding(pad, pad, pad, pad)
             setBackgroundColor(Color.parseColor("#0E1116"))
             addView(TextView(this@ConnectionDiagnosticsActivity).apply {
-                text = "Connection diagnostics"
+                text = getString(R.string.main_connection_diagnostics)
                 setTextColor(Color.parseColor("#F2F5F7"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
                 setPadding(0, 0, 0, dp(20))
@@ -64,12 +71,19 @@ class ConnectionDiagnosticsActivity : Activity() {
 
     private fun render(snapshot: ConnectionSnapshot) {
         statusView.text = buildString {
-            appendLine("Phase: ${snapshot.phase}")
-            appendLine("Accessory: ${snapshot.accessoryManufacturer ?: "-"} / ${snapshot.accessoryModel ?: "-"}")
-            appendLine("Bytes read: ${snapshot.bytesRead}")
-            appendLine("Bytes written: ${snapshot.bytesWritten}")
-            appendLine("Reconnect attempts: ${snapshot.reconnectAttempts}")
-            appendLine("Last error: ${snapshot.lastError ?: "-"}")
+            appendLine(getString(
+                R.string.diagnostics_phase,
+                snapshot.phase.localizedName(this@ConnectionDiagnosticsActivity).replaceFirstChar(Char::uppercase),
+            ))
+            appendLine(getString(
+                R.string.diagnostics_accessory,
+                snapshot.accessoryManufacturer ?: "-",
+                snapshot.accessoryModel ?: "-",
+            ))
+            appendLine(getString(R.string.diagnostics_bytes_read, snapshot.bytesRead))
+            appendLine(getString(R.string.diagnostics_bytes_written, snapshot.bytesWritten))
+            appendLine(getString(R.string.diagnostics_reconnect_attempts, snapshot.reconnectAttempts))
+            appendLine(getString(R.string.diagnostics_last_error, snapshot.lastError ?: "-"))
         }
     }
 }

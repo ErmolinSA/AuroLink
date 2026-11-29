@@ -29,3 +29,7 @@ usbmon-*.log
 
 # raw device logcat dumps (contain car/device IDs)
 cl*.txt
+
+# local emulator diagnostics / extracted vendor binaries
+emulator-wsl-*.txt
+vendor-extract/

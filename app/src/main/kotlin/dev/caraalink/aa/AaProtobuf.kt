@@ -76,13 +76,22 @@ object AaProtobuf {
                 WIRE_LENGTH -> {
                     val (len, next) = readVarint(data, i)
                     i = next
+                    val remaining = (data.size - i).toLong()
+                    require(len in 0L..remaining) { "length $len overruns buffer at $i/${data.size}" }
                     val n = len.toInt()
-                    require(n >= 0 && i + n <= data.size) { "length $n overruns buffer at $i/${data.size}" }
                     fields += Field(number, wireType, 0, data.copyOfRange(i, i + n))
                     i += n
                 }
-                WIRE_FIXED64 -> { fields += Field(number, wireType, 0, data.copyOfRange(i, i + 8)); i += 8 }
-                WIRE_FIXED32 -> { fields += Field(number, wireType, 0, data.copyOfRange(i, i + 4)); i += 4 }
+                WIRE_FIXED64 -> {
+                    require(i + 8 <= data.size) { "fixed64 overruns buffer at $i/${data.size}" }
+                    fields += Field(number, wireType, 0, data.copyOfRange(i, i + 8))
+                    i += 8
+                }
+                WIRE_FIXED32 -> {
+                    require(i + 4 <= data.size) { "fixed32 overruns buffer at $i/${data.size}" }
+                    fields += Field(number, wireType, 0, data.copyOfRange(i, i + 4))
+                    i += 4
+                }
                 else -> throw IllegalArgumentException("unsupported wire type $wireType (field $number)")
             }
         }

@@ -16,12 +16,13 @@ object CrashMarker {
     private const val KEY_SUMMARY = "last_crash_summary"
     private const val KEY_TRACE = "last_crash_trace"
 
+    @android.annotation.SuppressLint("ApplySharedPref")
     fun recordCrash(context: Context, threadName: String, throwable: Throwable) {
         val summary = "${throwable.javaClass.simpleName}: ${throwable.message} (on $threadName)"
         val trace = Log.getStackTraceString(throwable)
         runCatching {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putString(KEY_SUMMARY, summary).putString(KEY_TRACE, trace).apply()
+                .edit().putString(KEY_SUMMARY, summary).putString(KEY_TRACE, trace).commit()
         }.onFailure { Log.w("CrashMarker", "couldn't persist crash marker", it) }
     }
 

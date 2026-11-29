@@ -34,19 +34,35 @@ import android.view.accessibility.AccessibilityNodeInfo
  * (gave up at "FIND_VERSION") -- this rewrite matches the confirmed real
  * behavior instead of guessing at a fix.
  *
- * Action strings, the overflow content-description, and the arm-before-
- * launch pattern below are all taken directly from that decompiled source,
- * not invented.
+ * English action strings, the overflow content-description, and the
+ * arm-before-launch pattern below are taken from that decompiled source.
+ * The matcher also accepts their Russian equivalents.
  */
+@Suppress("DEPRECATION")
 class HeadUnitServerAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "HeadUnitServerA11y"
         private const val ARM_WINDOW_MS = 20_000L
+        private const val ANDROID_AUTO_PACKAGE = "com.google.android.projection.gearhead"
 
-        private val START_TEXTS = arrayOf("Start head unit server", "Start headunit server")
-        private val STOP_TEXTS = arrayOf("Stop head unit server", "Stop headunit server")
-        private val OVERFLOW_DESCRIPTIONS = arrayOf("More options", "More")
+        private val START_TEXTS = arrayOf(
+            "Start head unit server", "Start headunit server",
+            "Запустить сервер головного устройства", "Запустить сервер магнитолы",
+            "Запустить сервер медиасистемы",
+        )
+        private val STOP_TEXTS = arrayOf(
+            "Stop head unit server", "Stop headunit server",
+            "Остановить сервер головного устройства", "Остановить сервер магнитолы",
+            "Остановить сервер медиасистемы",
+        )
+        private val OVERFLOW_DESCRIPTIONS = arrayOf(
+            "More options", "More", "Другие параметры", "Ещё", "Еще",
+            "Дополнительные параметры", "Дополнительные функции", "Другие настройки",
+        )
+
+        internal fun normalizeLabel(text: String): String =
+            text.trim().lowercase(java.util.Locale.ROOT).replace('ё', 'е')
 
         @Volatile
         var instance: HeadUnitServerAccessibilityService? = null
@@ -62,9 +78,13 @@ class HeadUnitServerAccessibilityService : AccessibilityService() {
         private var recoveryStopTapped = false
         @Volatile
         private var recoveryMenuAttempts = 0
+        @Volatile
+        private var operationGeneration = 0L
 
         /** Call right before launching Android Auto's Settings UI. */
         fun arm(recoverIfRunning: Boolean = false) {
+            operationGeneration++
+            instance?.resetRuntimeState()
             armed = true
             this.recoverIfRunning = recoverIfRunning
             recoveryStopTapped = false
@@ -73,15 +93,23 @@ class HeadUnitServerAccessibilityService : AccessibilityService() {
         }
 
         fun disarm() {
+            operationGeneration++
             armed = false
             recoverIfRunning = false
             recoveryStopTapped = false
             recoveryMenuAttempts = 0
+            instance?.resetRuntimeState()
         }
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private var overflowOpened = false
+    @Volatile private var overflowOpened = false
+
+    private fun resetRuntimeState() {
+        operationGeneration++
+        overflowOpened = false
+        handler.removeCallbacksAndMessages(null)
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -89,6 +117,7 @@ class HeadUnitServerAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        resetRuntimeState()
         if (instance == this) instance = null
         super.onDestroy()
     }
@@ -101,12 +130,14 @@ class HeadUnitServerAccessibilityService : AccessibilityService() {
 
     /** Replays a car tap/swipe on the phone screen while mirroring. */
     fun dispatchStroke(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) return
+        val safeDuration = durationMs.coerceIn(1L, 60_000L)
         val path = android.graphics.Path().apply {
             moveTo(x1.coerceAtLeast(0f), y1.coerceAtLeast(0f))
             lineTo(x2.coerceAtLeast(0f), y2.coerceAtLeast(0f))
         }
         val gesture = android.accessibilityservice.GestureDescription.Builder()
-            .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, durationMs))
+            .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, safeDuration))
             .build()
         dispatchGesture(gesture, null, null)
     }
@@ -114,8 +145,7 @@ class HeadUnitServerAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!armed) return
         if (SystemClock.uptimeMillis() >= armedUntil) {
-            armed = false
-            overflowOpened = false
+            disarm()
             return
         }
 
@@ -128,135 +158,174 @@ class HeadUnitServerAccessibilityService : AccessibilityService() {
 
         val root = rootInActiveWindow ?: return
         try {
+            if (root.packageName?.toString() != ANDROID_AUTO_PACKAGE) return
             if (overflowOpened) {
-                // Was a real toggle (tap whichever of Start/Stop the menu
-                // shows) -- confirmed real bug (ChatGPT, grounded against a
-                // real log, 2026-11-04): the only caller (arm() has exactly
-                // one call site, HeadUnitServerLauncher.start()) always
-                // means "ensure the server is running," never "toggle it."
-                // A TCP probe that treats a failed connect as "server off"
-                // can be wrong (running but momentarily not accepting), and
-                // this used to tap "Stop" in that case -- confirmed live:
-                // server was on, got tapped off, AA connection reset, had
-                // to auto-recover a few seconds later. Start-only now:
-                // tap Start only when the server is actually off; if it's
-                // already on, there's nothing to do.
                 val startNode = findExactText(root, START_TEXTS)
-                val stopNode = findExactText(root, STOP_TEXTS)
                 if (startNode != null) {
-                    if (clickUpToAncestor(startNode)) {
+                    val clicked = try {
+                        clickUpToAncestor(startNode, root)
+                    } finally {
+                        if (startNode !== root) runCatching { startNode.recycle() }
+                    }
+                    if (clicked) {
                         Log.i(TAG, "Head unit server was off -- tapped 'Start head unit server'")
-                        // Leave the phone wherever it actually was -- forcing
-                        // CarAALink itself back to the front here was stealing
-                        // phone focus from whatever the owner was doing on it
-                        // (this is a background automation for the car
-                        // screen, not something that should interrupt the
-                        // phone). A back press closes AA's Settings screen
-                        // and reveals whatever was underneath -- the last app,
-                        // or home if there wasn't one.
-                        deactivate(pressBack = true)
+                        deactivate(pressBackCount = 1)
                         return
                     }
-                } else if (stopNode != null) {
-                    if (recoverIfRunning && !recoveryStopTapped) {
-                        if (clickUpToAncestor(stopNode)) {
-                            Log.w(TAG, "Head unit server is enabled but unresponsive -- tapped Stop for one controlled restart")
-                            recoveryStopTapped = true
-                            overflowOpened = false
-                            recoveryMenuAttempts = 0
-                            handler.postDelayed(::reopenMenuForRecovery, 900L)
-                            return
+                } else {
+                    val stopNode = findExactText(root, STOP_TEXTS)
+                    if (stopNode != null) {
+                        try {
+                            if (recoverIfRunning && !recoveryStopTapped) {
+                                if (clickUpToAncestor(stopNode, root)) {
+                                    Log.w(TAG, "Head unit server is enabled but unresponsive -- tapped Stop for one controlled restart")
+                                    recoveryStopTapped = true
+                                    overflowOpened = false
+                                    recoveryMenuAttempts = 0
+                                    handler.postDelayed(::reopenMenuForRecovery, 900L)
+                                    return
+                                }
+                            } else if (recoveryStopTapped) {
+                                return
+                            } else {
+                                Log.i(TAG, "Head unit server already on -- leaving it alone")
+                                // First back dismisses the open overflow popup; second closes AA Settings.
+                                deactivate(pressBackCount = 2)
+                                return
+                            }
+                        } finally {
+                            if (stopNode !== root) runCatching { stopNode.recycle() }
                         }
-                    } else if (recoveryStopTapped) {
-                        // The AA menu has not reflected the Stop tap yet.
-                        // Keep waiting for a fresh menu event; never tap Stop
-                        // twice during one recovery request.
-                        return
-                    } else {
-                        Log.i(TAG, "Head unit server already on -- leaving it alone")
-                        deactivate(pressBack = true)
-                        return
                     }
                 }
             }
 
-            if (!overflowOpened && clickByDescription(root, OVERFLOW_DESCRIPTIONS)) {
+            if (!overflowOpened && clickByDescription(root, root, OVERFLOW_DESCRIPTIONS)) {
                 Log.i(TAG, "Opened overflow menu")
                 overflowOpened = true
             }
         } finally {
-            root.recycle()
+            runCatching { root.recycle() }
         }
     }
 
-    private fun deactivate(pressBack: Boolean) {
+    private fun deactivate(pressBackCount: Int) {
+        val generation = ++operationGeneration
         armed = false
         recoverIfRunning = false
         overflowOpened = false
         recoveryStopTapped = false
         recoveryMenuAttempts = 0
-        if (pressBack) {
-            handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, 600L)
+        handler.removeCallbacksAndMessages(null)
+        if (pressBackCount >= 1) {
+            handler.postDelayed({ performBackIfStillInAndroidAuto(generation) }, 300L)
+        }
+        if (pressBackCount >= 2) {
+            handler.postDelayed({ performBackIfStillInAndroidAuto(generation) }, 750L)
+        }
+    }
+
+    private fun performBackIfStillInAndroidAuto(generation: Long) {
+        if (generation != operationGeneration) return
+        val root = rootInActiveWindow ?: return
+        try {
+            if (root.packageName?.toString() == ANDROID_AUTO_PACKAGE) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+        } finally {
+            runCatching { root.recycle() }
         }
     }
 
     private fun reopenMenuForRecovery() {
         if (!armed || !recoveryStopTapped) return
+        if (SystemClock.uptimeMillis() >= armedUntil) {
+            disarm()
+            return
+        }
         val root = rootInActiveWindow
         if (root != null) {
             try {
-                if (clickByDescription(root, OVERFLOW_DESCRIPTIONS)) {
+                if (root.packageName?.toString() == ANDROID_AUTO_PACKAGE &&
+                    clickByDescription(root, root, OVERFLOW_DESCRIPTIONS)
+                ) {
                     Log.i(TAG, "Reopened Android Auto menu to start the server after recovery")
                     overflowOpened = true
                     return
                 }
             } finally {
-                root.recycle()
+                runCatching { root.recycle() }
             }
         }
         recoveryMenuAttempts++
         if (recoveryMenuAttempts < 8) handler.postDelayed(::reopenMenuForRecovery, 500L)
         else {
             Log.e(TAG, "Could not reopen Android Auto menu after stopping the unresponsive server")
-            deactivate(pressBack = true)
+            deactivate(pressBackCount = 1)
         }
     }
 
     private fun findExactText(root: AccessibilityNodeInfo, candidates: Array<String>): AccessibilityNodeInfo? {
         for (candidate in candidates) {
+            val expected = normalizeLabel(candidate)
             val matches = root.findAccessibilityNodeInfosByText(candidate) ?: continue
+            var found: AccessibilityNodeInfo? = null
             for (node in matches) {
-                if (node.text?.toString()?.equals(candidate, ignoreCase = true) == true) return node
+                val text = node.text?.toString()
+                if (found == null && text != null && normalizeLabel(text) == expected) {
+                    found = node
+                } else if (node !== root) {
+                    runCatching { node.recycle() }
+                }
             }
+            if (found != null) return found
         }
         return null
     }
 
-    private fun clickExactText(root: AccessibilityNodeInfo, candidates: Array<String>): Boolean {
-        val node = findExactText(root, candidates) ?: return false
-        return clickUpToAncestor(node)
-    }
+    private fun clickByDescription(node: AccessibilityNodeInfo, candidates: Array<String>): Boolean =
+        clickByDescription(node, node, candidates)
 
-    private fun clickByDescription(node: AccessibilityNodeInfo, candidates: Array<String>): Boolean {
+    private fun clickByDescription(
+        node: AccessibilityNodeInfo,
+        root: AccessibilityNodeInfo,
+        candidates: Array<String>,
+    ): Boolean {
         val desc = node.contentDescription?.toString()
-        if (desc != null && candidates.any { it.equals(desc, ignoreCase = true) } && clickUpToAncestor(node)) {
-            return true
+        if (desc != null) {
+            val normalizedDesc = normalizeLabel(desc)
+            if (candidates.any { normalizeLabel(it) == normalizedDesc } && clickUpToAncestor(node, root)) {
+                return true
+            }
         }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            if (clickByDescription(child, candidates)) return true
+            val clicked = try {
+                clickByDescription(child, root, candidates)
+            } finally {
+                if (child !== root) runCatching { child.recycle() }
+            }
+            if (clicked) return true
         }
         return false
     }
 
-    private fun clickUpToAncestor(node: AccessibilityNodeInfo): Boolean {
+    private fun clickUpToAncestor(node: AccessibilityNodeInfo, root: AccessibilityNodeInfo? = null): Boolean {
         var target: AccessibilityNodeInfo? = node
         var hops = 0
         while (target != null && hops < 6) {
-            if (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-            target = target.parent
+            val current = target
+            if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                if (current !== node && current !== root) runCatching { current.recycle() }
+                return true
+            }
+            val parent = current.parent
+            if (current !== node && current !== root) runCatching { current.recycle() }
+            target = parent
             hops++
         }
+        val leftover = target
+        if (leftover != null && leftover !== node && leftover !== root) runCatching { leftover.recycle() }
         return false
     }
 }

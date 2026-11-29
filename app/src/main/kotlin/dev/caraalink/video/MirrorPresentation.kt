@@ -17,6 +17,7 @@ import android.view.TextureView
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
+import dev.caraalink.R
 
 /**
  * Car-side view while mirroring: a Home bar on the left and the phone screen,
@@ -35,6 +36,7 @@ class MirrorPresentation(
 ) : Presentation(context, display) {
 
     private var surface: Surface? = null
+    private var tracking = false
     private var downX = 0f
     private var downY = 0f
     private var downAt = 0L
@@ -42,6 +44,7 @@ class MirrorPresentation(
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        dev.caraalink.RussianLocale.applyToResources(context)
         val root = FrameLayout(context).apply { setBackgroundColor(Color.BLACK) }
         val area = FrameLayout(context)
         val texture = TextureView(context)
@@ -60,11 +63,28 @@ class MirrorPresentation(
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
         }
         texture.setOnTouchListener { v, ev ->
-            val nx = (ev.x / v.width).coerceIn(0f, 1f)
-            val ny = (ev.y / v.height).coerceIn(0f, 1f)
+            if (v.width <= 0 || v.height <= 0) return@setOnTouchListener false
+            val rawNx = ev.x / v.width
+            val rawNy = ev.y / v.height
+            if (!rawNx.isFinite() || !rawNy.isFinite()) return@setOnTouchListener false
+            val nx = rawNx.coerceIn(0f, 1f)
+            val ny = rawNy.coerceIn(0f, 1f)
             when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downX = nx; downY = ny; downAt = ev.eventTime }
-                MotionEvent.ACTION_UP -> onPhoneStroke(downX, downY, nx, ny, (ev.eventTime - downAt).coerceIn(30, 1500))
+                MotionEvent.ACTION_DOWN -> {
+                    tracking = true
+                    downX = nx
+                    downY = ny
+                    downAt = ev.eventTime
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (tracking) {
+                        tracking = false
+                        onPhoneStroke(downX, downY, nx, ny, (ev.eventTime - downAt).coerceIn(30, 1500))
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    tracking = false
+                }
             }
             true
         }
@@ -73,7 +93,7 @@ class MirrorPresentation(
         area.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
             val aw = r - l
             val ah = b - t
-            if (aw <= 0 || ah <= 0) return@addOnLayoutChangeListener
+            if (aw <= 0 || ah <= 0 || phoneWidth <= 0 || phoneHeight <= 0) return@addOnLayoutChangeListener
             val scale = minOf(aw.toFloat() / phoneWidth, ah.toFloat() / phoneHeight)
             val w = (phoneWidth * scale).toInt()
             val h = (phoneHeight * scale).toInt()
@@ -91,6 +111,7 @@ class MirrorPresentation(
         // AaCarPresentation's equivalent button).
         root.addView(TextView(context).apply {
             text = "‹"
+            contentDescription = context.getString(R.string.back_button)
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)

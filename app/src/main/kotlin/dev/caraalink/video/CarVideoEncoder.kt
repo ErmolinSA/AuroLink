@@ -3,6 +3,7 @@ package dev.caraalink.video
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -20,90 +21,170 @@ class CarVideoEncoder(
     private val fps: Int,
     private val bitRate: Int,
     private val onFrame: (data: ByteArray, isConfig: Boolean, isKey: Boolean) -> Unit,
+    private val onError: ((MediaCodec.CodecException) -> Unit)? = null,
 ) : VideoEncoder {
-    private val thread = HandlerThread("CarVideoEncoder").also { it.start() }
-    private val codec: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+    private val codecLock = Any()
+    private val released = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var thread: HandlerThread? = null
+    private var codec: MediaCodec? = null
+    private var emittedCodecConfig = false
     override lateinit var inputSurface: Surface
         private set
-    @Volatile private var released = false
 
     override fun start() {
+        val safeFps = fps.coerceAtLeast(1)
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            // Static screens produce no new frames; repeat so the car keeps getting video.
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / fps)
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / safeFps)
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-            setInteger(MediaFormat.KEY_LEVEL, levelFor(width, height, fps))
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            // KEY_LOW_LATENCY alone left the logged output format at
-            // latency=4 (frames, ~133ms @ 30fps) -- longer than the 80ms
-            // starvation window. KEY_LATENCY is the explicit encoder frame-
-            // latency hint (separate from LOW_LATENCY); added per
-            // OpenCFLink's own encoder config. Not guaranteed honored by
-            // this hardware -- check the logged output format for whether
-            // latency actually drops after this.
+            setInteger(MediaFormat.KEY_LEVEL, levelFor(width, height, safeFps))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
             setInteger(MediaFormat.KEY_LATENCY, 1)
+        }
+        val t = HandlerThread("CarVideoEncoder").also { it.start() }
+        val c: MediaCodec = try {
+            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        } catch (e: Throwable) {
+            t.quitSafely()
+            throw e
+        }
+        synchronized(codecLock) {
+            thread = t
+            codec = c
         }
         val callback = object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
 
             override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                if (released) return
-                try {
-                    val buf = codec.getOutputBuffer(index)
-                    if (buf != null && info.size > 0) {
-                        val bytes = ByteArray(info.size)
-                        buf.position(info.offset)
-                        buf.get(bytes)
-                        val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                        val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                        onFrame(bytes, isConfig, isKey)
+                var bytes: ByteArray? = null
+                var isConfig = false
+                var isKey = false
+                synchronized(codecLock) {
+                    if (released.get() || this@CarVideoEncoder.codec !== codec) return
+                    try {
+                        val buf = codec.getOutputBuffer(index)
+                        if (buf != null && info.size > 0) {
+                            val copied = ByteArray(info.size)
+                            buf.position(info.offset)
+                            buf.get(copied)
+                            bytes = copied
+                            isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                            isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                            if (isConfig) emittedCodecConfig = true
+                        }
+                    } catch (e: IllegalStateException) {
+                        Log.w(TAG, "output after release", e)
+                    } finally {
+                        runCatching { codec.releaseOutputBuffer(index, false) }
                     }
-                    codec.releaseOutputBuffer(index, false)
-                } catch (e: IllegalStateException) {
-                    Log.w(TAG, "output after release", e)
+                    Unit
+                }
+                val payload = bytes ?: return
+                if (!released.get()) {
+                    onFrame(payload, isConfig, isKey)
                 }
             }
 
             override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
                 Log.e(TAG, "encoder error", e)
+                if (!released.get() && this@CarVideoEncoder.codec === codec) {
+                    onError?.invoke(e)
+                }
             }
 
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
                 Log.i(TAG, "format: $format")
+                if (released.get() || emittedCodecConfig) return
+                val csd0 = format.getByteBuffer("csd-0")
+                val csd1 = format.getByteBuffer("csd-1")
+                if (csd0 != null) {
+                    val out = java.io.ByteArrayOutputStream()
+                    val b0 = ByteArray(csd0.remaining())
+                    csd0.duplicate().get(b0)
+                    out.write(b0)
+                    if (csd1 != null) {
+                        val b1 = ByteArray(csd1.remaining())
+                        csd1.duplicate().get(b1)
+                        out.write(b1)
+                    }
+                    val combined = out.toByteArray()
+                    if (combined.isNotEmpty()) {
+                        emittedCodecConfig = true
+                        onFrame(combined, true, false)
+                    }
+                }
             }
         }
-        val handler = Handler(thread.looper)
-        codec.setCallback(callback, handler)
+        val handler = Handler(t.looper)
         try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (e: Exception) {
-            // Some encoders reject the baseline/level/low-latency hints; retry plain.
-            Log.w(TAG, "configure with hints failed, retrying plain", e)
-            listOf(MediaFormat.KEY_PROFILE, MediaFormat.KEY_LEVEL, MediaFormat.KEY_LOW_LATENCY, MediaFormat.KEY_LATENCY).forEach { format.removeKey(it) }
-            codec.reset()
-            codec.setCallback(callback, handler)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            c.setCallback(callback, handler)
+            try {
+                c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e: Exception) {
+                Log.w(TAG, "configure with profile/level hints failed, retrying without profile/level", e)
+                format.removeKey(MediaFormat.KEY_PROFILE)
+                format.removeKey(MediaFormat.KEY_LEVEL)
+                c.reset()
+                c.setCallback(callback, handler)
+                try {
+                    c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } catch (e2: Exception) {
+                    Log.w(TAG, "configure with latency hints failed, retrying plain", e2)
+                    format.removeKey(MediaFormat.KEY_LATENCY)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) format.removeKey(MediaFormat.KEY_LOW_LATENCY)
+                    c.reset()
+                    c.setCallback(callback, handler)
+                    c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+            }
+            inputSurface = c.createInputSurface()
+            c.start()
+        } catch (e: Throwable) {
+            release()
+            throw e
         }
-        inputSurface = codec.createInputSurface()
-        codec.start()
     }
 
     override fun requestKeyFrame() {
-        if (released) return
-        runCatching { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+        synchronized(codecLock) {
+            if (released.get()) return
+            runCatching {
+                codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+            }
+        }
+    }
+
+    override fun setBitrate(bps: Int) {
+        synchronized(codecLock) {
+            if (released.get()) return
+            runCatching {
+                codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) })
+            }.onFailure { Log.w(TAG, "live bitrate change to $bps failed", it) }
+        }
     }
 
     override fun release() {
-        if (released) return
-        released = true
-        runCatching { codec.stop() }
-        runCatching { codec.release() }
-        runCatching { inputSurface.release() }
-        thread.quitSafely()
+        if (!released.compareAndSet(false, true)) return
+        val t: HandlerThread?
+        synchronized(codecLock) {
+            codec?.let {
+                runCatching { it.stop() }
+                runCatching { it.release() }
+            }
+            codec = null
+            if (::inputSurface.isInitialized) {
+                runCatching { inputSurface.release() }
+            }
+            t = thread
+            thread = null
+        }
+        t?.quitSafely()
     }
 
     companion object {

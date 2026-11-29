@@ -21,6 +21,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextClock
 import android.widget.TextView
+import dev.caraalink.R
 import dev.caraalink.widgets.NowPlayingInfo
 import java.io.File
 
@@ -52,8 +53,9 @@ class CarHomePresentation(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        dev.caraalink.RussianLocale.applyToResources(context)
         val frame = FrameLayout(context).apply { setBackgroundColor(Color.parseColor("#0A0F12")) }
-        val built = buildHomeContent(context, tiles)
+        val built = buildHomeContent(context, tiles, hasTopStartButton = onExit != null)
         statusView = built.statusView
         infoView = built.infoView
         frame.addView(built.root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -62,6 +64,7 @@ class CarHomePresentation(
             frame.addView(
                 TextView(context).apply {
                     text = "‹"
+                    contentDescription = context.getString(R.string.back_button)
                     gravity = Gravity.CENTER
                     setTextColor(Color.WHITE)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
@@ -83,12 +86,7 @@ class CarHomePresentation(
         // flickers between two near-identical colours keeps frames flowing.
         val ticker = android.view.View(context)
         frame.addView(ticker, FrameLayout.LayoutParams(1, 1))
-        android.animation.ValueAnimator.ofInt(0, 1).apply {
-            duration = 1000L / 30
-            repeatCount = android.animation.ValueAnimator.INFINITE
-            addUpdateListener { ticker.setBackgroundColor(if (it.animatedValue == 0) 0xFF0A0F12.toInt() else 0xFF0A0F13.toInt()) }
-            start()
-        }
+        CarFramePulse(ticker)
         setContentView(frame)
     }
 
@@ -104,6 +102,34 @@ class CarHomePresentation(
     companion object {
         /** Image the owner picked on the phone (Settings tab in the app). */
         fun backgroundFile(context: Context) = File(context.applicationContext.filesDir, "car_background.jpg")
+
+        private val bgCacheLock = Any()
+        private var cachedBgKey: Pair<String, Long>? = null
+        private var cachedBgBitmap: android.graphics.Bitmap? = null
+
+        internal fun cachedBackground(file: File): android.graphics.Bitmap? = synchronized(bgCacheLock) {
+            val key = file.absolutePath to file.lastModified()
+            if (cachedBgKey == key) cachedBgBitmap else null
+        }
+
+        internal fun loadBackgroundAsync(file: File, onLoaded: (android.graphics.Bitmap) -> Unit) {
+            val key = file.absolutePath to file.lastModified()
+            val cached = synchronized(bgCacheLock) {
+                if (cachedBgKey == key) cachedBgBitmap else null
+            }
+            if (cached != null) {
+                onLoaded(cached)
+                return
+            }
+            Thread({
+                val bmp = runCatching { BitmapFactory.decodeFile(file.path) }.getOrNull() ?: return@Thread
+                synchronized(bgCacheLock) {
+                    cachedBgKey = key
+                    cachedBgBitmap = bmp
+                }
+                Handler(Looper.getMainLooper()).post { onLoaded(bmp) }
+            }, "CarHomeBgDecode").apply { isDaemon = true }.start()
+        }
     }
 }
 
@@ -117,7 +143,11 @@ data class CarHomeContent(val root: android.view.View, val statusView: TextView,
  * and in an on-phone preview ([dev.caraalink.aa.AaPreviewActivity]) without
  * two implementations drifting apart.
  */
-fun buildHomeContent(context: Context, tiles: List<CarHomePresentation.Tile>): CarHomeContent {
+fun buildHomeContent(
+    context: Context,
+    tiles: List<CarHomePresentation.Tile>,
+    hasTopStartButton: Boolean = false,
+): CarHomeContent {
     fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics).toInt()
 
     fun tileView(tile: CarHomePresentation.Tile) = LinearLayout(context).apply {
@@ -145,13 +175,16 @@ fun buildHomeContent(context: Context, tiles: List<CarHomePresentation.Tile>): C
 
     val pad = dp(24)
     val frame = FrameLayout(context).apply { setBackgroundColor(Color.parseColor("#0A0F12")) }
+    val bgView = ImageView(context).apply {
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        setColorFilter(Color.argb(90, 0, 0, 0)) // keep text readable on bright photos
+        visibility = View.GONE
+    }
+    frame.addView(bgView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     CarHomePresentation.backgroundFile(context).takeIf { it.exists() }?.let { file ->
-        BitmapFactory.decodeFile(file.path)?.let { bmp ->
-            frame.addView(ImageView(context).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                setImageDrawable(BitmapDrawable(context.resources, bmp))
-                setColorFilter(Color.argb(90, 0, 0, 0)) // keep text readable on bright photos
-            }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        CarHomePresentation.loadBackgroundAsync(file) { bmp ->
+            bgView.setImageDrawable(BitmapDrawable(context.resources, bmp))
+            bgView.visibility = View.VISIBLE
         }
     }
 
@@ -159,9 +192,11 @@ fun buildHomeContent(context: Context, tiles: List<CarHomePresentation.Tile>): C
         orientation = LinearLayout.VERTICAL
         setPadding(pad, pad, pad, pad)
     }
+    val headerStartOffset = if (hasTopStartButton) dp(56) else 0
     val statusView = TextView(context).apply {
         setTextColor(Color.parseColor("#C9D3DA"))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        if (headerStartOffset > 0) setPadding(headerStartOffset, 0, 0, 0)
     }
     root.addView(statusView)
 
@@ -171,7 +206,7 @@ fun buildHomeContent(context: Context, tiles: List<CarHomePresentation.Tile>): C
     val widgetsView = TextView(context).apply {
         setTextColor(Color.parseColor("#9AA7AE"))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        setPadding(0, dp(4), 0, 0)
+        setPadding(headerStartOffset, dp(4), 0, 0)
     }
     root.addView(widgetsView)
     val widgetHandler = Handler(Looper.getMainLooper())
@@ -180,14 +215,21 @@ fun buildHomeContent(context: Context, tiles: List<CarHomePresentation.Tile>): C
             val battery = context.getSystemService(BatteryManager::class.java)
                 ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 }
             val parts = mutableListOf<String>()
-            if (battery != null) parts += "Phone battery $battery%"
-            NowPlayingInfo.summary()?.let { parts += if (NowPlayingInfo.isPlaying) "Playing: $it" else "Paused: $it" }
+            if (battery != null) parts += context.getString(R.string.car_phone_battery, battery)
+            NowPlayingInfo.snapshot()?.let { np ->
+                np.summary()?.let {
+                    parts += context.getString(if (np.isPlaying) R.string.car_playing else R.string.car_paused, it)
+                }
+            }
             widgetsView.text = parts.joinToString("   •   ")
             widgetHandler.postDelayed(this, 3000)
         }
     }
     widgetsView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-        override fun onViewAttachedToWindow(v: View) { widgetTick.run() }
+        override fun onViewAttachedToWindow(v: View) {
+            widgetHandler.removeCallbacks(widgetTick)
+            widgetTick.run()
+        }
         override fun onViewDetachedFromWindow(v: View) { widgetHandler.removeCallbacks(widgetTick) }
     })
 

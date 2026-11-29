@@ -36,8 +36,14 @@ import dev.caraalink.video.buildHomeContent
  */
 class AaPreviewActivity : Activity() {
 
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(dev.caraalink.RussianLocale.wrap(newBase))
+        dev.caraalink.RussianLocale.applyToActivity(this)
+    }
+
     private var decoder: AaVideoDecoder? = null
     private var probe: AaSessionProbe? = null
+    private var ownsProbe = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -48,15 +54,11 @@ class AaPreviewActivity : Activity() {
         val home = buildHomeContent(
             this,
             listOf(
-                CarHomePresentation.Tile("Android Auto", R.drawable.ic_tile_android_auto, Color.parseColor("#1E8E3E")) { showAaSession() },
-                CarHomePresentation.Tile("Phone screen", R.drawable.ic_tile_phone_screen, Color.parseColor("#1A73E8")) {
-                    Toast.makeText(
-                        this,
-                        "Phone-screen mirroring only does something with a real car plugged in -- nothing to preview here",
-                        Toast.LENGTH_LONG,
-                    ).show()
+                CarHomePresentation.Tile(getString(R.string.tile_android_auto), R.drawable.ic_tile_android_auto, Color.parseColor("#1E8E3E")) { showAaSession() },
+                CarHomePresentation.Tile(getString(R.string.tile_phone_screen), R.drawable.ic_tile_phone_screen, Color.parseColor("#1A73E8")) {
+                    Toast.makeText(this, R.string.preview_mirror_unavailable, Toast.LENGTH_LONG).show()
                 },
-                CarHomePresentation.Tile("Settings", R.drawable.ic_tile_settings, Color.parseColor("#5F6368")) {
+                CarHomePresentation.Tile(getString(R.string.tile_settings), R.drawable.ic_tile_settings, Color.parseColor("#5F6368")) {
                     startActivity(Intent(this, SettingsActivity::class.java))
                 },
             ),
@@ -117,9 +119,13 @@ class AaPreviewActivity : Activity() {
         // which one triggered this particular down/up/move.
         var lastMoveAt = 0L
         surfaceView.setOnTouchListener { view, event ->
+            if (view.width <= 0 || view.height <= 0) return@setOnTouchListener false
             val action = when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> 0
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> 1
+                MotionEvent.ACTION_DOWN -> 0
+                MotionEvent.ACTION_UP -> 1
+                MotionEvent.ACTION_POINTER_DOWN -> 5
+                MotionEvent.ACTION_POINTER_UP -> 6
+                MotionEvent.ACTION_CANCEL -> 1
                 MotionEvent.ACTION_MOVE -> {
                     val now = System.currentTimeMillis()
                     if (now - lastMoveAt < 30) return@setOnTouchListener true
@@ -139,26 +145,49 @@ class AaPreviewActivity : Activity() {
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                val dec = AaVideoDecoder(config.resolution.width, config.resolution.height)
-                dec.start(holder.surface)
+                val existing = AaSessionProbe.active
+                if (existing != null && !existing.isPreview) {
+                    Toast.makeText(this@AaPreviewActivity, R.string.preview_mirror_unavailable, Toast.LENGTH_SHORT).show()
+                    showHome()
+                    return
+                }
+                val dec = AaVideoDecoder(config.resolution.width, config.resolution.height) {
+                    runOnUiThread {
+                        val s = surfaceView.holder.surface
+                        if (s != null && s.isValid && decoder != null) {
+                            runCatching { decoder?.start(s) }
+                            probe?.attachVideoSink { ts, nal -> decoder?.feed(ts, nal) }
+                        }
+                    }
+                }
+                val started = runCatching { dec.start(holder.surface) }.isSuccess
+                if (!started) {
+                    dec.stop()
+                    return
+                }
                 decoder = dec
 
-                val target = AaSessionProbe.active
-                    ?: AaSessionProbe(this@AaPreviewActivity, AaSessionProbe.Config(preview = true))
+                val target = if (existing != null && existing.isPreview) {
+                    ownsProbe = false
+                    existing
+                } else {
+                    ownsProbe = true
+                    AaSessionProbe(this@AaPreviewActivity, AaSessionProbe.Config(preview = true))
+                }
                 target.attachVideoSink { ts, nal -> decoder?.feed(ts, nal) }
                 probe = target
-                if (AaSessionProbe.active == null) target.start()
+                if (ownsProbe) target.start()
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {}
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
-                // Same fix as CarSession's real-car path: actually end the
-                // session instead of just detaching the sink, so backing
-                // out of the preview disconnects from the phone's own
-                // head-unit-server mode instead of leaving it connected.
-                probe?.stop()
+                if (ownsProbe) {
+                    probe?.stop()
+                }
                 probe?.videoSink = null
+                probe = null
+                ownsProbe = false
                 decoder?.stop()
                 decoder = null
             }
@@ -166,7 +195,7 @@ class AaPreviewActivity : Activity() {
 
         root.addView(
             Button(this).apply {
-                text = "Back to car home"
+                text = getString(R.string.preview_back_home)
                 setOnClickListener { showHome() }
             },
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START),

@@ -28,6 +28,13 @@ class ProjectionRequestActivity : Activity() {
                     .putExtra(UsbLinkForegroundService.EXTRA_RESULT_CODE, resultCode)
                     .putExtra(UsbLinkForegroundService.EXTRA_RESULT_DATA, data)
             )
+        } else if (requestCode == REQUEST_CODE) {
+            runCatching {
+                startService(
+                    Intent(this, UsbLinkForegroundService::class.java)
+                        .setAction(UsbLinkForegroundService.ACTION_PROJECTION_DENIED)
+                )
+            }
         }
         finish()
     }

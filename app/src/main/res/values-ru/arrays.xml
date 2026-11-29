@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="resolution_mode_entries">
+        <item>@string/array_resolution_auto</item>
+        <item>@string/array_resolution_custom</item>
+    </string-array>
+    <string-array name="resolution_mode_values">
+        <item>auto</item>
+        <item>custom</item>
+    </string-array>
+
+    <string-array name="car_orientation_entries">
+        <item>@string/array_orientation_auto</item>
+        <item>@string/array_orientation_landscape</item>
+        <item>@string/array_orientation_portrait</item>
+    </string-array>
+    <string-array name="car_orientation_values">
+        <item>auto</item>
+        <item>landscape</item>
+        <item>portrait</item>
+    </string-array>
+
+    <string-array name="frame_rate_entries">
+        <item>@string/array_frame_rate_30</item>
+        <item>@string/array_frame_rate_60</item>
+    </string-array>
+    <string-array name="frame_rate_values">
+        <item>30</item>
+        <item>60</item>
+    </string-array>
+
+    <string-array name="aa_fill_mode_entries">
+        <item>@string/array_fill_fit</item>
+        <item>@string/array_fill_fill</item>
+    </string-array>
+    <string-array name="aa_fill_mode_values">
+        <item>fit</item>
+        <item>fill</item>
+    </string-array>
+
+    <string-array name="aa_audio_route_entries">
+        <item>@string/array_audio_bt_preferred</item>
+        <item>@string/array_audio_device_only</item>
+        <item>@string/array_audio_phone_direct</item>
+    </string-array>
+    <string-array name="aa_audio_route_values">
+        <item>bt_preferred</item>
+        <item>device_only</item>
+        <item>phone_direct</item>
+    </string-array>
+
+    <string-array name="update_channel_entries">
+        <item>@string/array_update_stable</item>
+        <item>@string/array_update_dev</item>
+    </string-array>
+    <string-array name="update_channel_values">
+        <item>stable</item>
+        <item>dev</item>
+    </string-array>
+
+    <string-array name="car_body_color_entries">
+        <item>@string/car_color_graphite</item>
+        <item>@string/car_color_black</item>
+        <item>@string/car_color_white</item>
+        <item>@string/car_color_silver</item>
+        <item>@string/car_color_green</item>
+        <item>@string/car_color_blue</item>
+        <item>@string/car_color_red</item>
+    </string-array>
+    <string-array name="car_body_color_values">
+        <item>graphite</item>
+        <item>black</item>
+        <item>white</item>
+        <item>silver</item>
+        <item>green</item>
+        <item>blue</item>
+        <item>red</item>
+    </string-array>
+</resources>

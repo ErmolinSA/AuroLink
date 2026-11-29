@@ -26,20 +26,23 @@ class CarFeatures(private val context: Context) {
 
     fun start() {
         if (started || !hasLocation()) return
-        val lm = context.getSystemService(LocationManager::class.java)
-        try {
-            lm.getProviders(true).forEach { p ->
+        val lm = context.getSystemService(LocationManager::class.java) ?: return
+        var registeredAny = false
+        for (p in lm.getProviders(true)) {
+            try {
                 lm.getLastKnownLocation(p)?.let { if (last == null || it.time > last!!.time) last = it }
                 lm.requestLocationUpdates(p, 1000L, 0f, listener, Looper.getMainLooper())
+                registeredAny = true
+            } catch (_: SecurityException) {
+            } catch (_: IllegalArgumentException) {
             }
-            started = true
-        } catch (_: SecurityException) {
         }
+        started = registeredAny
     }
 
     fun stop() {
         if (!started) return
-        runCatching { context.getSystemService(LocationManager::class.java).removeUpdates(listener) }
+        runCatching { context.getSystemService(LocationManager::class.java)?.removeUpdates(listener) }
         started = false
     }
 
@@ -49,24 +52,27 @@ class CarFeatures(private val context: Context) {
         else -> null
     }
 
+    private fun Double.finiteOrZero(): Double = if (isFinite()) this else 0.0
+
     private fun gps(): JSONObject {
         val loc = last ?: return JSONObject().put("status", false)
         return JSONObject()
             .put("status", true)
-            .put("longitude", loc.longitude)
-            .put("latitude", loc.latitude)
-            .put("speed", loc.speed.toDouble())
-            .put("altitude", loc.altitude)
-            .put("course", loc.bearing.toDouble())
+            .put("longitude", loc.longitude.finiteOrZero())
+            .put("latitude", loc.latitude.finiteOrZero())
+            .put("speed", loc.speed.toDouble().finiteOrZero())
+            .put("altitude", loc.altitude.finiteOrZero())
+            .put("course", loc.bearing.toDouble().finiteOrZero())
             .put("time", loc.time)
             .put("province", "").put("city", "").put("district", "")
             .put("road", "").put("number", "").put("poiname", "")
     }
 
     private fun online(): Boolean {
-        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
     private fun hasLocation() =

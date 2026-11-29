@@ -1,5 +1,8 @@
 package dev.caraalink.connection
 
+import android.content.Context
+import dev.caraalink.R
+
 /**
  * Lifecycle state of the USB link to the head unit. Shared between the
  * foreground service, the connection-diagnostics screen, and the USB
@@ -13,6 +16,17 @@ enum class ConnectionPhase {
     RECONNECTING,
     ERROR,
 }
+
+fun ConnectionPhase.localizedName(context: Context): String = context.getString(
+    when (this) {
+        ConnectionPhase.DISCONNECTED -> R.string.connection_disconnected
+        ConnectionPhase.ATTACHED -> R.string.connection_attached
+        ConnectionPhase.SNIFFING -> R.string.connection_sniffing
+        ConnectionPhase.STREAMING -> R.string.connection_streaming
+        ConnectionPhase.RECONNECTING -> R.string.connection_reconnecting
+        ConnectionPhase.ERROR -> R.string.connection_error
+    },
+)
 
 data class ConnectionSnapshot(
     val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
@@ -36,11 +50,35 @@ object ConnectionStateHolder {
         private set
 
     private val listeners = mutableListOf<(ConnectionSnapshot) -> Unit>()
+    private val dispatchLock = Any()
+    private val pendingUpdates = ArrayDeque<Pair<ConnectionSnapshot, List<(ConnectionSnapshot) -> Unit>>>()
+    private var draining = false
 
-    @Synchronized
     fun update(transform: (ConnectionSnapshot) -> ConnectionSnapshot) {
-        snapshot = transform(snapshot)
-        listeners.toList().forEach { it(snapshot) }
+        synchronized(this) {
+            val updated = transform(snapshot)
+            snapshot = updated
+            pendingUpdates.addLast(updated to listeners.toList())
+        }
+        drainPendingUpdates()
+    }
+
+    private fun drainPendingUpdates() {
+        synchronized(dispatchLock) {
+            if (draining) return
+            draining = true
+        }
+        try {
+            while (true) {
+                val next = synchronized(this) {
+                    if (pendingUpdates.isEmpty()) null else pendingUpdates.removeFirst()
+                } ?: break
+                next.second.forEach { it(next.first) }
+            }
+        } finally {
+            synchronized(dispatchLock) { draining = false }
+            if (synchronized(this) { pendingUpdates.isNotEmpty() }) drainPendingUpdates()
+        }
     }
 
     @Synchronized

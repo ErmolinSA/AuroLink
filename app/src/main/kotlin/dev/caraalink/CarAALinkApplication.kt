@@ -21,8 +21,13 @@ class CarAALinkApplication : Application() {
 
     private val logger by lazy { DiagnosticLogger(this, "app") }
 
+    override fun attachBaseContext(base: android.content.Context) {
+        super.attachBaseContext(RussianLocale.wrap(base))
+    }
+
     override fun onCreate() {
         super.onCreate()
+        RussianLocale.applyApplicationLocale(this)
         installCrashLogger()
         startSelfLogcatCapture()
         // Carry a previous crash's full trace into THIS launch's own log
@@ -76,9 +81,10 @@ class CarAALinkApplication : Application() {
      */
     private fun startSelfLogcatCapture() {
         Thread({
+            var process: java.lang.Process? = null
             try {
                 val pid = Process.myPid().toString()
-                val process = ProcessBuilder("logcat", "-v", "threadtime", "--pid", pid)
+                process = ProcessBuilder("logcat", "-v", "threadtime", "--pid", pid)
                     .redirectErrorStream(true)
                     .start()
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
@@ -89,6 +95,8 @@ class CarAALinkApplication : Application() {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Self-logcat capture failed to start", e)
+            } finally {
+                runCatching { process?.destroy() }
             }
         }, "SelfLogcatCapture").apply { isDaemon = true }.start()
     }

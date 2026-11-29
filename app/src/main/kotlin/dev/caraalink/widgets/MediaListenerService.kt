@@ -18,14 +18,23 @@ import android.service.notification.StatusBarNotification
  */
 class MediaListenerService : NotificationListenerService() {
 
-    private val logger by lazy { dev.caraalink.diagnostics.DiagnosticLogger(this, "now-playing") }
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val logger by lazy { dev.caraalink.diagnostics.DiagnosticLogger(applicationContext, "now-playing") }
     private var activeController: MediaController? = null
+    private var sessionsListenerRegistered = false
     private val controllerCallback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: android.media.MediaMetadata?) = publish()
         override fun onPlaybackStateChanged(state: PlaybackState?) = publish()
         override fun onSessionDestroyed() {
             activeController = null
-            NowPlayingInfo.clear()
+            val manager = getSystemService(MediaSessionManager::class.java)
+            val component = android.content.ComponentName(this@MediaListenerService, MediaListenerService::class.java)
+            val remaining = runCatching { manager?.getActiveSessions(component) }.getOrNull().orEmpty()
+            if (remaining.isNotEmpty()) {
+                pickController(remaining)
+            } else {
+                NowPlayingInfo.clear()
+            }
         }
     }
 
@@ -36,19 +45,38 @@ class MediaListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         logger.log("listener connected")
-        val manager = getSystemService(MediaSessionManager::class.java)
+        val manager = getSystemService(MediaSessionManager::class.java) ?: return
         val component = android.content.ComponentName(this, MediaListenerService::class.java)
-        runCatching { manager.addOnActiveSessionsChangedListener(sessionsListener, component) }
-            .onFailure { logger.log("addOnActiveSessionsChangedListener failed: $it") }
+        if (!sessionsListenerRegistered) {
+            runCatching {
+                manager.addOnActiveSessionsChangedListener(sessionsListener, component, mainHandler)
+                sessionsListenerRegistered = true
+            }.onFailure { logger.log("addOnActiveSessionsChangedListener failed: $it") }
+        }
         runCatching { pickController(manager.getActiveSessions(component)) }
             .onFailure { logger.log("getActiveSessions failed: $it") }
     }
 
-    override fun onListenerDisconnected() {
-        super.onListenerDisconnected()
-        activeController?.unregisterCallback(controllerCallback)
+    private fun detachAll() {
+        if (sessionsListenerRegistered) {
+            runCatching {
+                getSystemService(MediaSessionManager::class.java)?.removeOnActiveSessionsChangedListener(sessionsListener)
+            }
+            sessionsListenerRegistered = false
+        }
+        activeController?.let { runCatching { it.unregisterCallback(controllerCallback) } }
         activeController = null
         NowPlayingInfo.clear()
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        detachAll()
+    }
+
+    override fun onDestroy() {
+        detachAll()
+        super.onDestroy()
     }
 
     // Notification content itself is irrelevant here; only the permission matters.
@@ -60,10 +88,14 @@ class MediaListenerService : NotificationListenerService() {
         // first one that has metadata at all (e.g. paused) over nothing.
         val next = controllers.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
             ?: controllers.firstOrNull { it.metadata != null }
-        if (next === activeController) { publish(); return }
-        activeController?.unregisterCallback(controllerCallback)
+        if (next?.sessionToken == activeController?.sessionToken) {
+            activeController = next
+            publish()
+            return
+        }
+        activeController?.let { runCatching { it.unregisterCallback(controllerCallback) } }
         activeController = next
-        next?.registerCallback(controllerCallback)
+        next?.registerCallback(controllerCallback, mainHandler)
         logger.log("active media session -> ${next?.packageName ?: "none"}")
         publish()
     }
@@ -76,7 +108,11 @@ class MediaListenerService : NotificationListenerService() {
             return
         }
         val title = metadata.getString(android.media.MediaMetadata.METADATA_KEY_TITLE)
+            ?.takeIf { it.isNotBlank() }
+            ?: metadata.getString(android.media.MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
         val artist = metadata.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST)
+            ?.takeIf { it.isNotBlank() }
+            ?: metadata.getString(android.media.MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
         val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
         NowPlayingInfo.update(title, artist, playing)
     }

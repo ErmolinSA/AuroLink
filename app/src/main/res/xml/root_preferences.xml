@@ -150,8 +150,7 @@
         <SwitchPreferenceCompat
             android:key="debug_mode"
             android:title="@string/pref_debug_mode_title"
-            android:summary="@string/pref_debug_mode_summary"
-            android:defaultValue="true" />
+            android:summary="@string/pref_debug_mode_summary" />
         <SwitchPreferenceCompat
             android:key="debug_verbose_logging"
             android:title="@string/pref_protocol_sniffer_title"

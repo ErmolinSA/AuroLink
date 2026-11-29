@@ -1,104 +1,126 @@
+# AuroLink — Android Auto по USB для магнитол с CarbitLink
+
 <p align="center">
-  <img src="docs/readme/banner.svg" alt="CarAALink" width="100%" />
+  <img src="docs/readme/banner.svg" alt="AuroLink" width="100%" />
 </p>
 
-CarAALink is a native Android replacement for a CarbitLink USB CarPlay/Android
-Auto dongle. An Android phone connects directly to a factory head unit that
-speaks CarbitLink; no external adapter is required.
+**AuroLink** — бесплатное Android-приложение с открытым исходным кодом, которое заменяет внешний USB-адаптер CarbitLink / EasyConnection. Вы подключаете телефон обычным USB-кабелем к штатной магнитоле автомобиля и получаете **настоящий полноэкранный Android Auto** (Яндекс Навигатор, 2ГИС, Google Карты, Spotify, Яндекс Музыка, звонки и голосовое управление).
 
-## What is implemented
+Проверено вживую на **Jetour Dashing 2024** + **Samsung Galaxy S24 Ultra** (`1920×1080`, `60 к/с`, прямой видеопоток H.264 без перекодировки). Также подходит для других автомобилей со штатным CarbitLink / EasyConnection (Jetour, Chery, Omoda, Jaecoo, Geely, Changan и др.).
 
-- **CarbitLink transport and phone mirroring** — ADB-over-AOA transport, PXC
-  control, H.264 video, touch replay, car home screen, GPS/network responses,
-  and bounded USB reconnects.
-- **Real Android Auto on the car screen** — the phone runs Android Auto's
-  head-unit-server developer mode while CarAALink acts as the receiver. The
-  implementation includes version exchange, TLS, service discovery, channel
-  negotiation, H.264 decode, and rendering into the same CarbitLink encoder
-  used by phone mirroring.
-- **AA input** — single- and multi-touch forwarding, coordinate remapping for
-  cropped video, touch-slop filtering for car-screen jitter, and cancellation
-  handling.
-- **AA audio and microphone** — AAC media decode with playback prebuffering,
-  microphone capture, and explicit output routing to a paired Bluetooth A2DP
-  device or the phone speaker. Raw audio over the CarbitLink USB protocol is
-  not implemented; car-speaker playback uses the car's Bluetooth connection.
-- **Reliability** — focus-aware AA watchdog, adaptive CarbitLink bitrate,
-  frame-drop/reference-chain handling, stale-session callback protection, and
-  lifecycle cleanup for animations and Android contexts.
-- **Hybrid video** — optional direct H.264 passthrough on exact resolution
-  matches, with automatic fallback to the encoder, stream guards, and bounded
-  USB/media flow control.
-- **Three AA audio streams** — AAC media plus PCM guidance and system sounds,
-  local ducking, phone-call handling, microphone routing, and recovery from a
-  dead AudioTrack.
-- **Local diagnostics** — Russian debug console, markers, telemetry, and
-  user-initiated report export through Telegram, MAX, or Android sharing.
+---
 
-Protocol details are based on live captures, decompiled evidence, and cited
-open-source implementations. Unconfirmed wire details must remain marked as
-unknown rather than being guessed; see `claude/claude.md` and
-`docs/CarbitLink-Protocol.md`.
+## Скачать приложение
 
-## Requirements
+👉 **[Скачать последнюю версию AuroLink (APK) из раздела Releases](https://github.com/ErmolinSA/AuroLink/releases/latest)**
 
-- Android 10 or newer.
-- Android Auto installed, with developer mode and **Head unit server** enabled.
-  In Android Auto's developer settings this is normally exposed as **Start head
-  unit server**. CarAALink can automate that start through its accessibility
-  service after developer mode has been enabled manually.
-- A USB connection to a compatible CarbitLink/EasyConnection factory head unit.
-- Bluetooth pairing with the car for audio through the car speakers.
-- Runtime permissions requested by the app, including microphone, location,
-  notifications, nearby Bluetooth devices on Android 12+, and screen capture
-  when phone mirroring is used.
+> Выбирайте файл **`AuroLink-1.1.0-release.apk`** (релизная подписанная сборка).  
+> Требуется **Android 10 или новее** и установленный **Android Auto** (обычно уже встроен в Android).
 
-The local personal build is displayed as **AuroLink** and forces a Russian interface,
-including when the phone's system language is not Russian. English resources remain
-available as a localization fallback in the source tree. The Android Auto
-accessibility automation recognizes both English and Russian head-unit-server labels.
+---
 
-## Build
+## Настройка за 3 минуты (пошаговая инструкция)
 
-Use JDK 17 and Android SDK 34:
+### Шаг 1. Установка APK
+1. Скачайте файл `AuroLink-1.1.0-release.apk` на телефон и откройте его.
+2. Если Android спросит разрешение на установку из браузера / Telegram — включите **«Разрешить установку из этого источника»**.
+3. **Почему может появиться предупреждение Google Play Защиты?**  
+   Приложение распространяется напрямую через GitHub (вне Google Play), поэтому Android и Play Защита автоматически показывают стандартное предупреждение для всех сторонних APK — это нормально. Весь исходный код AuroLink открыт прямо в этом репозитории.  
+   Если появилось окно проверки: нажмите **«Подробнее» → «Всё равно установить»**.
+
+---
+
+### Шаг 2. Разрешения в AuroLink
+Откройте **AuroLink** — при первом запуске откроется короткий чеклист разрешений. Пройдите его сверху вниз (после последнего пункта экран закроется сам):
+
+1. **Специальные возможности** — нужны, чтобы AuroLink сам запускал Android Auto при подключении кабеля.
+   - Нажмите **«Открыть AuroLink в спец. возможностях»** → выберите **AuroLink** → включите тумблер.
+   - **Если на Android 13–17 (Samsung One UI и др.) тумблер серый и пишет «Ограниченная настройка»:**
+     1. Сначала один раз нажмите на серый тумблер AuroLink (чтобы появилось всплывающее окно) и нажмите **ОК**.
+     2. Вернитесь в AuroLink и нажмите кнопку **«Тумблер серый? Открыть «О приложении»»**.
+     3. В правом верхнем углу нажмите **⋮ (три точки)** → **«Разрешить ограниченные настройки»** и подтвердите PIN / отпечатком.
+     4. Снова откройте **Специальные возможности → Установленные приложения → AuroLink** и включите тумблер.
+2. **Работа в фоне (батарея)** — нажмите **«Разрешить в фоне»**, чтобы телефон не разрывал USB при выключенном экране.
+3. **Микрофон**, **Bluetooth автомобиля**, **Уведомления** — нажмите **«Разрешить»**.
+
+---
+
+### Шаг 3. Один раз включить режим разработчика в Android Auto
+Без этого пункта Android Auto не разрешает принимать подключение на экран автомобиля:
+
+1. Откройте **Настройки телефона** и найдите через поиск **«Android Auto»**.
+2. Прокрутите страницу настроек Android Auto в самый низ до пункта **«Версия»** (или «Версия и разрешения»).
+3. Быстро нажмите на «Версия» **10 раз подряд** → в появившемся окне *«Разрешить настройки для разработчиков?»* нажмите **ОК**.
+
+*(Всё — это делается один раз. Дальше AuroLink будет сам запускать службу Android Auto в фоне.)*
+
+---
+
+### Шаг 4. Подключение к автомобилю
+1. **Подключите Bluetooth автомобиля** к телефону (один раз — дальше будет подключаться автоматически).
+2. **Подключите телефон к USB-порту автомобиля** хорошим кабелем передачи данных.
+3. Если на телефоне появится окно выбора приложения для USB-аксессуара — выберите **AuroLink** и нажмите **«Всегда»**.
+4. Через пару секунд на экране автомобиля откроется **полноэкранный Android Auto** — экран телефона можно выключить и убрать в карман.
+
+---
+
+## Частые вопросы (FAQ)
+
+### Обязательно ли подключать Bluetooth? Нельзя ли звук по USB-шнуру?
+Да, Bluetooth нужен. Штатный протокол CarbitLink в большинстве магнитол (включая Jetour Dashing) не открывает аудиоканалы по USB и передаёт звук и микрофон через штатный Bluetooth автомобиля. При этом весь USB-канал свободен под плавное видео `1920×1080 @ 60 к/с`. Если Bluetooth временно отключён, звук пойдёт через динамик телефона.
+
+### На экране машины висит «Android Auto: запуск…» и дальше не идёт
+Почти всегда причина одна — не выполнен **Шаг 3** (режим разработчика в Android Auto). Нажмите 10 раз на «Версия» в настройках Android Auto и подтвердите «ОК». Для проверки можно нажать `⋮` в правом верхнем углу настроек Android Auto и убедиться, что там есть пункт **«Запустить сервер головного устройства»**.
+
+### Как выйти из полноэкранного Android Auto обратно в меню?
+- Нажмите стандартную иконку **«Выход»** внутри списка приложений Android Auto, **либо**
+- **Удерживайте 2 секунды** палец в самом верхнем левом углу экрана автомобиля.
+
+### Как поменять цвет машины на главном экране AuroLink?
+Нажмите прямо на изображение машины на главном экране (или в правом нижнем углу картинки) — доступно 7 цветов кузова.
+
+### Если что-то работает не так — как отправить лог для разбора?
+1. На главном экране AuroLink нажмите круглую кнопку терминала **`>_`** (рядом с шестерёнкой настроек).
+2. Включите тумблер **«Режим отладки и логов»** (он не снижает качество видео и не отключает 60 к/с).
+3. Если в поездке случился сбой — нажмите **«Поставить метку в журнале»**, а затем **«Отправить в Telegram»** или **«Отправить в MAX»** (или сохраните файл в «Загрузки») и приложите к Issue в этом репозитории.
+
+---
+
+## Основные возможности
+
+- **Прямой видеопоток H.264 (60 к/с без перекодировки)** при точном совпадении с 16:9 (`1920×1080` / `1280×720`) и автоматический безопасный откат в кодировщик при изменении окна (например, климат-бар или камера) без разрыва сессии.
+- **Защита штатной магнитолы:** проверка H.264 профиля/уровня (8-bit, Level ≤ 4.2 для Android 9), автоматический предохранитель при обрывах USB, ограничение очередей и битрейта.
+- **3 аудиопотока Android Auto:** музыка (AAC), голосовые подсказки навигатора (PCM с автоматическим приглушением музыки) и системные звуки, плюс микрофон и корректная обработка звонков.
+- **Прямой мультитач** (масштабирование карт двумя пальцами) и кнопки «Назад» / «Домой».
+- **Оформление для OLED-экранов:** тёмная тема `#050608`, 7 студийных вариантов цвета кузова, русский интерфейс и встроенная консоль диагностики.
+
+---
+
+## Сборка из исходников (для разработчиков)
+
+Требуются **JDK 17** и **Android SDK 34**:
 
 ```bash
-./gradlew assembleDebug
+# Отладочная сборка + юнит-тесты + lint
+./gradlew clean testDebugUnitTest lintDebug assembleDebug
+
+# Релизная сборка (при наличии локального keystore.properties — не коммитить!)
+./gradlew assembleRelease
 ```
 
-The installable, debug-signed APK is written to:
+Пример локального `keystore.properties` в корне проекта (игнорируется в `.gitignore`):
 
-```text
-app/build/outputs/apk/debug/app-debug.apk
+```properties
+storeFile=aurolink-release.jks
+storePassword=ВАШ_ПАРОЛЬ
+keyAlias=aurolink
+keyPassword=ВАШ_ПАРОЛЬ
 ```
 
-Install it over an existing CarAALink debug build with:
+---
 
-```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
+## Благодарности и лицензия
 
-## Verify
+Форк и глубокая доработка проекта [JObersi10/CarAALink](https://github.com/JObersi10/CarAALink) (отдельные улучшения также изучены по `alimorgaan/AA-Bridge`).
 
-```bash
-./gradlew testDebugUnitTest lintDebug assembleDebug
-```
-
-The test suite covers pure-Kotlin protocol/state logic and Android UI/lifecycle
-behavior through Robolectric. These checks do not replace an end-to-end test
-with the target phone and head unit. CarbitLink implementations differ between
-vehicles, so a new phone/head-unit combination still needs a live USB, video,
-touch, audio, and reconnect validation before being called production-ready.
-
-## Project layout
-
-- `app/` — Android application, AA receiver, CarbitLink session, video/audio,
-  settings, diagnostics, and tests.
-- `protocol/` — isolated reverse-engineered CarbitLink protocol definitions.
-- `docs/` — protocol notes and implementation plans.
-- `claude/` — chronological hardware findings and working notes.
-- `.github/workflows/` — debug build, tests, and development APK publishing.
-
-## License
-
-GPL-3.0 — see [LICENSE](LICENSE).
+Распространяется под лицензией **GPL-3.0** — см. [LICENSE](LICENSE).

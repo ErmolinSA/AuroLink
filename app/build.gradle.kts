@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -43,11 +45,35 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+
+        val keystorePropsFile = rootProject.file("keystore.properties")
+        val releaseProps = Properties().apply {
+            if (keystorePropsFile.isFile) {
+                keystorePropsFile.inputStream().use(::load)
+            }
+        }
+        val relStorePath = System.getenv("AUROLINK_KEYSTORE_PATH") ?: releaseProps.getProperty("storeFile")
+        val relStorePass = System.getenv("AUROLINK_KEYSTORE_PASSWORD") ?: releaseProps.getProperty("storePassword")
+        val relKeyAlias = System.getenv("AUROLINK_KEY_ALIAS") ?: releaseProps.getProperty("keyAlias")
+        val relKeyPass = System.getenv("AUROLINK_KEY_PASSWORD") ?: releaseProps.getProperty("keyPassword")
+        if (!relStorePath.isNullOrBlank() && !relStorePass.isNullOrBlank() && !relKeyAlias.isNullOrBlank() && !relKeyPass.isNullOrBlank()) {
+            create("release") {
+                storeFile = rootProject.file(relStorePath)
+                storePassword = relStorePass
+                keyAlias = relKeyAlias
+                keyPassword = relKeyPass
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            isDebuggable = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 

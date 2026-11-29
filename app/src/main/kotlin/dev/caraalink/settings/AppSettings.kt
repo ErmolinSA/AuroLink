@@ -94,7 +94,7 @@ object AppSettings {
         prefs(context).getBoolean("auto_reconnect_usb", true)
 
     fun debugMode(context: Context): Boolean =
-        prefs(context).getBoolean("debug_mode", true)
+        prefs(context).getBoolean("debug_mode", dev.caraalink.BuildConfig.DEBUG)
 
     fun setDebugMode(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean("debug_mode", enabled).apply()

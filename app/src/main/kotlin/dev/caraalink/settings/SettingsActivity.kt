@@ -149,6 +149,8 @@ class SettingsActivity : AppCompatActivity() {
                 true
             }
             updateBackgroundSummary()
+            findPreference<androidx.preference.SwitchPreferenceCompat>("debug_mode")?.isChecked =
+                AppSettings.debugMode(requireContext())
         }
 
         private fun showCarProfilesDialog() {

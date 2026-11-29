@@ -34,8 +34,8 @@ import java.net.URL
  */
 object UpdateChecker {
 
-    private const val OWNER = "JObersi10"
-    private const val REPO = "CarAALink"
+    private const val OWNER = "ErmolinSA"
+    private const val REPO = "AuroLink"
     private const val DEV_RELEASE_TAG = "dev"
     private const val CHANNEL_ID = "app_updates"
     private const val NOTIFICATION_ID = 4

@@ -43,6 +43,15 @@ class AaMicCapture(private val context: Context, private val onChunk: (ByteArray
     private var previousSpeakerphoneOn = false
     private var legacyScoRequested = false
 
+    private fun diag(message: String) {
+        runCatching {
+            val appCtx = context.applicationContext ?: context
+            if (appCtx.filesDir != null) {
+                dev.caraalink.diagnostics.DiagnosticLogger(appCtx, "aa-mic").log(message)
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
     @Synchronized
@@ -95,20 +104,39 @@ class AaMicCapture(private val context: Context, private val onChunk: (ByteArray
             return false
         }
         thread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             val buf = ByteArray(CHUNK_BYTES)
+            var chunks = 0L
+            var nonZeroChunks = 0L
+            var loggedSignal = false
+            var loggedSilenceWarning = false
             try {
                 while (running.get()) {
                     val n = rec.read(buf, 0, buf.size)
                     if (n > 0) {
+                        chunks++
+                        val peak = peakPcm16(buf, n)
+                        if (peak > 0) {
+                            nonZeroChunks++
+                            if (!loggedSignal) {
+                                loggedSignal = true
+                                diag("mic capturing live audio (chunk#$chunks peak=$peak)")
+                            }
+                        } else if (chunks == 50L && !loggedSignal && !loggedSilenceWarning) {
+                            loggedSilenceWarning = true
+                            diag("WARNING: first 50 mic chunks (~1s) are pure silence (check RECORD_AUDIO / mic FGS / BT SCO)")
+                        }
                         onChunk(if (n == buf.size) buf.copyOf() else buf.copyOf(n))
                     } else if (n < 0) {
                         Log.w(TAG, "AudioRecord.read returned error $n; stopping capture")
+                        diag("AudioRecord.read error=$n; stopping")
                         break
                     }
                 }
             } catch (e: Exception) {
                 if (running.get()) Log.w(TAG, "AudioRecord capture loop failed", e)
             } finally {
+                diag("mic capture stopped (chunks=$chunks nonZero=$nonZeroChunks)")
                 running.set(false)
                 // Always release AudioRecord on the capture thread after read() exits
                 // so native JNI read() never races AudioRecord.release().
@@ -161,8 +189,10 @@ class AaMicCapture(private val context: Context, private val onChunk: (ByteArray
                     if (target != null) {
                         val accepted = audioManager.setCommunicationDevice(target)
                         Log.i(TAG, "Microphone communication device type=${target.type}, accepted=$accepted")
+                        diag("mic route type=${target.type} accepted=$accepted btPreferred=$bluetoothPreferred")
                     } else {
                         Log.i(TAG, "No communication device available; using the default microphone route")
+                        diag("mic route default (no communication device) btPreferred=$bluetoothPreferred")
                     }
                 } else if (bluetoothPreferred) {
                     audioManager.startBluetoothSco()
@@ -175,6 +205,18 @@ class AaMicCapture(private val context: Context, private val onChunk: (ByteArray
                 }
             }.onFailure { Log.w(TAG, "Could not select the microphone route", it) }
         }
+    }
+
+    private fun peakPcm16(bytes: ByteArray, length: Int): Int {
+        var peak = 0
+        var i = 0
+        while (i + 1 < length) {
+            val sample = (bytes[i].toInt() and 0xFF) or (bytes[i + 1].toInt() shl 8)
+            val abs = if (sample == Short.MIN_VALUE.toInt()) Short.MAX_VALUE.toInt() else kotlin.math.abs(sample)
+            if (abs > peak) peak = abs
+            i += 2
+        }
+        return peak
     }
 
     private fun hasBluetoothPermission(): Boolean =

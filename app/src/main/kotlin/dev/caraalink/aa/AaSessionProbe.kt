@@ -92,6 +92,20 @@ class AaSessionProbe(
             else -> 16
         }
 
+        /** All media channels (including microphone source) answer MEDIA_SETUP with MEDIA_CONFIG (0x8003). */
+        internal fun setupResponseMessageId(@Suppress("UNUSED_PARAMETER") channelId: Int): Int =
+            AaFraming.MSG_MEDIA_CONFIG
+
+        /** Replies to MicrophoneRequest (0x8005) must use MicrophoneResponse (0x8006). */
+        internal fun microphoneResponseMessageId(): Int = AaFraming.MSG_MEDIA_MICROPHONE_RESPONSE
+
+        /** Encodes `MicrophoneResponse { status = 1, session_id = 2 }`. */
+        internal fun buildMicrophoneResponse(status: Int, sessionId: Int): ByteArray =
+            AaProtobuf.Writer()
+                .int(1, status)
+                .int(2, sessionId)
+                .build()
+
         /**
          * Encodes `InputReport` (`timestamp=1`, `key_event=4 { keys=1 (repeated) {
          * keycode=1, down=2, metastate=3, longpress=4 } }`) per aasdk `InputReport.proto`.
@@ -279,6 +293,11 @@ class AaSessionProbe(
 
     @Volatile
     private var micCapture: AaMicCapture? = null
+
+    private var micSessionSeq = 0
+    private var activeMicSessionId = 0
+    @Volatile
+    private var micCredits: java.util.concurrent.Semaphore? = null
 
     @Volatile
     private var audioPlayer: AaAudioPlayer? = null
@@ -588,6 +607,9 @@ class AaSessionProbe(
         hasReceivedVideo = false
         videoFocusMode = 1
         avAckSession.clear()
+        micSessionSeq = 0
+        activeMicSessionId = 0
+        micCredits = null
         return try {
             val identity = AaIdentity.load(context)
             val s = createSocket().apply {
@@ -707,7 +729,9 @@ class AaSessionProbe(
                     val chId = AaFraming.controlMessageId(message.payload)
                     val chBody = if (message.payload.size >= 2) message.payload.copyOfRange(2, message.payload.size) else ByteArray(0)
                     val sniffing = dev.caraalink.settings.AppSettings.verboseLogging(context)
-                    if (chId != AaFraming.MSG_MEDIA_DATA || sniffing) {
+                    val isHighVolumeAck = chId == AaFraming.MSG_AV_MEDIA_ACK &&
+                        message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE
+                    if ((chId != AaFraming.MSG_MEDIA_DATA && !isHighVolumeAck) || sniffing) {
                         val hex = if (sniffing) " " + dev.caraalink.diagnostics.ProtocolSniffer.hexPreview(chBody) else ""
                         logger.log(
                             "MESSAGE on ${AaFraming.channelName(message.channelId)} " +
@@ -734,11 +758,7 @@ class AaSessionProbe(
                             .int(2, maxUnacked)
                             .int(3, 0) // configuration_indices[0]
                             .build()
-                        val responseId = if (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE) {
-                            AaFraming.MSG_MEDIA_SETUP
-                        } else {
-                            AaFraming.MSG_MEDIA_CONFIG
-                        }
+                        val responseId = setupResponseMessageId(message.channelId)
                         channel.sendChannelSpecific(message.channelId, responseId, config)
                         if (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO) {
                             videoFocusMode = 1
@@ -785,7 +805,8 @@ class AaSessionProbe(
                     } else if (chId == AaFraming.MSG_MEDIA_STOP &&
                         (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO ||
                             message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO ||
-                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO)
+                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO ||
+                            message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE)
                     ) {
                         logger.log("RX MEDIA_STOP on ${AaFraming.channelName(message.channelId)}")
                         when (message.channelId) {
@@ -799,6 +820,9 @@ class AaSessionProbe(
                                 executeSafe(guidanceExecutor) { guidancePlayer?.pauseAndReset() }
                             AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO ->
                                 executeSafe(guidanceExecutor) { systemPlayer?.pauseAndReset() }
+                            AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE -> {
+                                stopMicCapture()
+                            }
                         }
                     } else if (chId == AaFraming.MSG_MEDIA_DATA && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO) {
                         if (chBody.size > 8) {
@@ -883,38 +907,73 @@ class AaSessionProbe(
                             AaFraming.MSG_BLUETOOTH_PAIRING_RESPONSE,
                             buildBluetoothPairingResponse(paired),
                         )
+                    } else if (chId == AaFraming.MSG_AV_MEDIA_ACK &&
+                        message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE
+                    ) {
+                        val fields = runCatching { AaProtobuf.parse(chBody) }.getOrNull().orEmpty()
+                        val tsCount = fields.count { it.number == 3 }
+                        val ackCount = if (tsCount > 0) {
+                            tsCount
+                        } else {
+                            fields.firstOrNull { it.number == 2 }?.varint?.toInt()?.coerceIn(1, 32) ?: 1
+                        }
+                        micCredits?.release(ackCount)
                     } else if (chId == AaFraming.MSG_MEDIA_MICROPHONE_REQUEST &&
                         message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE
                     ) {
-                        val open = runCatching { AaProtobuf.parse(chBody) }.getOrNull()
-                            ?.firstOrNull { it.number == 1 }?.varint == 1L
-                        logger.log("RX MICROPHONE_REQUEST open=$open")
-                        val micStatus = if (open) {
-                            micCapture?.stop()
-                            val capture = AaMicCapture(context) { pcm ->
+                        val fields = runCatching { AaProtobuf.parse(chBody) }.getOrNull().orEmpty()
+                        val open = fields.firstOrNull { it.number == 1 }?.varint == 1L
+                        val maxUnacked = fields.firstOrNull { it.number == 4 }?.varint?.toInt()?.coerceIn(1, 32) ?: 2
+                        logger.log("RX MICROPHONE_REQUEST open=$open maxUnacked=$maxUnacked")
+                        if (open) {
+                            stopMicCapture()
+                            val sessionId = ++micSessionSeq
+                            activeMicSessionId = sessionId
+                            val credits = java.util.concurrent.Semaphore(maxUnacked)
+                            micCredits = credits
+                            val responseSent = CountDownLatch(1)
+                            lateinit var capture: AaMicCapture
+                            capture = AaMicCapture(context) { pcm ->
+                                if (!responseSent.await(2, TimeUnit.SECONDS)) return@AaMicCapture
+                                if (micCapture !== capture) return@AaMicCapture
+                                // Pace uplink frames against phone's max_unacked ACKs without
+                                // permanently deadlocking if an older peer skips ACKs.
+                                runCatching { credits.tryAcquire(250, TimeUnit.MILLISECONDS) }
+                                if (micCapture !== capture) return@AaMicCapture
                                 val payload = ByteArray(8 + pcm.size)
-                                var ts = System.nanoTime() / 1000
+                                var ts = SystemClock.elapsedRealtime() * 1000L
                                 for (i in 7 downTo 0) { payload[i] = (ts and 0xFF).toByte(); ts = ts shr 8 }
                                 pcm.copyInto(payload, 8)
                                 runCatching {
                                     channel.sendChannelSpecific(message.channelId, AaFraming.MSG_MEDIA_DATA, payload)
-                                }
+                                }.onFailure { logger.log("mic uplink send failed: $it") }
                             }
-                            if (capture.start()) {
+                            val started = capture.start()
+                            val micStatus = if (started) {
                                 micCapture = capture
                                 0 // STATUS_SUCCESS
                             } else {
                                 micCapture = null
+                                micCredits = null
                                 logger.log("MICROPHONE_REQUEST rejected: microphone capture failed or permission denied")
-                                -1 // STATUS_UNSOLICITED_MESSAGE / error
+                                -1 // STATUS_INTERNAL_ERROR
                             }
+                            // Send MicrophoneResponse (0x8006) strictly BEFORE releasing PCM uplink frames.
+                            channel.sendChannelSpecific(
+                                message.channelId,
+                                microphoneResponseMessageId(),
+                                buildMicrophoneResponse(micStatus, sessionId),
+                            )
+                            responseSent.countDown()
                         } else {
-                            micCapture?.stop()
-                            micCapture = null
-                            0
+                            val sessionId = activeMicSessionId
+                            stopMicCapture()
+                            channel.sendChannelSpecific(
+                                message.channelId,
+                                microphoneResponseMessageId(),
+                                buildMicrophoneResponse(0, sessionId),
+                            )
                         }
-                        val microphoneResponse = AaProtobuf.Writer().int(1, micStatus).int(2, 0).build()
-                        channel.sendChannelSpecific(message.channelId, AaFraming.MSG_MEDIA_MICROPHONE_REQUEST, microphoneResponse)
                     } else if (chId == AaFraming.MSG_INPUT_BINDING_REQUEST && message.channelId == AaServiceDiscovery.CHANNEL_INPUT_SOURCE) {
                         logger.log("RX INPUT_BINDING_REQUEST -> OK")
                         channel.sendChannelSpecific(message.channelId, AaFraming.MSG_INPUT_BINDING_RESPONSE, AaProtobuf.Writer().int(1, 0).build())
@@ -1018,8 +1077,7 @@ class AaSessionProbe(
             avAckSession.clear()
             audioFocusController?.stop()
             audioFocusController = null
-            micCapture?.stop()
-            micCapture = null
+            stopMicCapture()
             guidancePlayer?.stop()
             guidancePlayer = null
             systemPlayer?.stop()
@@ -1030,6 +1088,14 @@ class AaSessionProbe(
             runCatching { socket?.close() }
             socket = null
         }
+    }
+
+    private fun stopMicCapture() {
+        val current = micCapture
+        micCapture = null
+        micCredits?.release(32)
+        micCredits = null
+        current?.stop()
     }
 
     private fun getOrCreateGuidancePlayer(): AaPcmAudioPlayer =

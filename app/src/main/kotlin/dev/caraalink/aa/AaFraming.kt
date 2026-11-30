@@ -82,9 +82,7 @@ object AaFraming {
     const val MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION = 32776
     const val MSG_AV_MEDIA_ACK = 32772
     const val MSG_MEDIA_MICROPHONE_REQUEST = 32773
-    // Quirk, cited from aasdk's MediaSourceService::sendMicrophoneOpenResponse():
-    // the response re-sends the REQUEST id, there is no separate response id in
-    // practice even though MediaMessageId.proto defines 32774.
+    const val MSG_MEDIA_MICROPHONE_RESPONSE = 32774
 
     // SensorMessageId.proto (sensor channel)
     const val MSG_SENSOR_REQUEST = 32769
@@ -197,6 +195,7 @@ object AaFraming {
         CHANNEL_MEDIA_SINK_SYSTEM_AUDIO -> "MEDIA_SINK_SYSTEM_AUDIO"
         CHANNEL_BLUETOOTH -> "BLUETOOTH"
         CHANNEL_INPUT_SOURCE -> "INPUT_SOURCE"
+        AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE -> "MEDIA_SOURCE_MIC"
         else -> "ch$id"
     }
 
@@ -224,6 +223,8 @@ object AaFraming {
         MSG_MEDIA_VIDEO_FOCUS_REQUEST -> "MEDIA_VIDEO_FOCUS_REQUEST"
         MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION -> "MEDIA_VIDEO_FOCUS_NOTIFICATION"
         MSG_AV_MEDIA_ACK -> "AV_MEDIA_ACK"
+        MSG_MEDIA_MICROPHONE_REQUEST -> "MICROPHONE_REQUEST"
+        MSG_MEDIA_MICROPHONE_RESPONSE -> "MICROPHONE_RESPONSE"
         else -> "msg#$id"
     }
 

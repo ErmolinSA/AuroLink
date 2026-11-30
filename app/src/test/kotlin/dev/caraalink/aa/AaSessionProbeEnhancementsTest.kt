@@ -170,4 +170,25 @@ class AaSessionProbeEnhancementsTest {
         assertEquals(newConfig.toList(), cachedConfig.toList())
         assertNull(cachedKeyframe)
     }
+
+    @Test
+    fun `microphone channel uses MEDIA_CONFIG for setup and MICROPHONE_RESPONSE with session id`() {
+        assertEquals(
+            AaFraming.MSG_MEDIA_CONFIG,
+            AaSessionProbe.setupResponseMessageId(AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE),
+        )
+        assertEquals(
+            AaFraming.MSG_MEDIA_CONFIG,
+            AaSessionProbe.setupResponseMessageId(AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO),
+        )
+        assertEquals(
+            AaFraming.MSG_MEDIA_MICROPHONE_RESPONSE,
+            AaSessionProbe.microphoneResponseMessageId(),
+        )
+        assertEquals(32774, AaFraming.MSG_MEDIA_MICROPHONE_RESPONSE)
+
+        val response = AaProtobuf.parse(AaSessionProbe.buildMicrophoneResponse(status = 0, sessionId = 3))
+        assertEquals(0L, response.first { it.number == 1 }.varint)
+        assertEquals(3L, response.first { it.number == 2 }.varint)
+    }
 }

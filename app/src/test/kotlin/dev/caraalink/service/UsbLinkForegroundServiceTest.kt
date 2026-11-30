@@ -105,7 +105,7 @@ class UsbLinkForegroundServiceTest {
     }
 
     @Test
-    fun `media projection start preserves connected and microphone types`() {
+    fun `projection intent does not request media projection foreground type`() {
         val controller = Robolectric.buildService(
             UsbLinkForegroundService::class.java,
             Intent().setAction(UsbLinkForegroundService.ACTION_PROJECTION_GRANTED)
@@ -113,22 +113,17 @@ class UsbLinkForegroundServiceTest {
                 .putExtra(UsbLinkForegroundService.EXTRA_RESULT_DATA, Intent()),
         ).create()
         shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val mockSession = mock(dev.caraalink.link.CarSession::class.java)
         UsbLinkForegroundService::class.java.getDeclaredField("session").apply {
             isAccessible = true
-            set(controller.get(), mock(dev.caraalink.link.CarSession::class.java))
+            set(controller.get(), mockSession)
         }
 
         try {
             controller.startCommand(0, 1)
 
-            assertEquals(
-                listOf(
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-                ),
-                RecordingForegroundServiceShadow.startedTypes,
-            )
+            org.mockito.Mockito.verify(mockSession).cancelMirrorRequest()
+            assertEquals(emptyList<Int>(), RecordingForegroundServiceShadow.startedTypes)
         } finally {
             controller.destroy()
         }

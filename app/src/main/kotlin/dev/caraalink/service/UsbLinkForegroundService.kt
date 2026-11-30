@@ -10,7 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.media.projection.MediaProjectionManager
 import dev.caraalink.accessibility.HeadUnitServerAccessibilityService
 import dev.caraalink.link.CarSession
 import android.hardware.usb.UsbAccessory
@@ -252,39 +251,13 @@ class UsbLinkForegroundService : Service() {
         }
     }
 
-    private fun onProjectionGranted(intent: Intent) {
+    private fun onProjectionGranted(@Suppress("UNUSED_PARAMETER") intent: Intent) {
         cancelCaptureNotification()
-        val code = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
-        val data = IntentCompat.getParcelableExtra(intent, EXTRA_RESULT_DATA, Intent::class.java)
-        if (data == null) {
-            if (session == null) {
-                runCatching {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        buildNotification(ConnectionStateHolder.snapshot),
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-                    )
-                }
-                stopSelfCleanly()
-            }
-            return
+        session?.cancelMirrorRequest()
+        if (session == null && sniffer == null && adbProbe == null) {
+            runCatching { startForegroundWithMic() }
+            stopSelfCleanly()
         }
-        if (session == null) {
-            // Consent can arrive before the session's foreground start; hold it until then.
-            pendingProjection = code to data
-            runCatching {
-                startForeground(
-                    NOTIFICATION_ID,
-                    buildNotification(ConnectionStateHolder.snapshot),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-                )
-            }
-            if (pendingAccessory == null) {
-                stopSelfCleanly()
-            }
-            return
-        }
-        applyProjection(code, data)
     }
 
     private fun startForegroundWithMic(
@@ -312,17 +285,9 @@ class UsbLinkForegroundService : Service() {
         startForeground(NOTIFICATION_ID, notification, baseTypes)
     }
 
-    private fun applyProjection(code: Int, data: Intent) {
-        try {
-            // Android 14+: the foreground service must carry the mediaProjection type before getMediaProjection().
-            startForegroundWithMic(
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            )
-            val projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
-            if (projection != null) session?.setProjection(projection)
-        } catch (e: Exception) {
-            Log.w(TAG, "applyProjection failed", e)
-        }
+    private fun applyProjection(@Suppress("UNUSED_PARAMETER") code: Int, @Suppress("UNUSED_PARAMETER") data: Intent) {
+        // Screen capture (MediaProjection) was intentionally removed to keep permissions minimal.
+        session?.cancelMirrorRequest()
     }
 
     private fun cancelCaptureNotification() {
@@ -336,19 +301,7 @@ class UsbLinkForegroundService : Service() {
         }
 
         override fun requestScreenCapture() {
-            val ctx = this@UsbLinkForegroundService
-            val intent = Intent(ctx, ProjectionRequestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { startActivity(intent) }.onFailure { Log.w(TAG, "requestScreenCapture failed", it) }
-            // Android may silently block activity starts from the background; the notification always works.
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.notify(NOTIFICATION_ID_CAPTURE, NotificationCompat.Builder(ctx, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_menu_slideshow)
-                .setContentTitle(getString(R.string.notification_capture_title))
-                .setContentText(getString(R.string.notification_capture_text))
-                .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setContentIntent(PendingIntent.getActivity(ctx, 1, intent, PendingIntent.FLAG_IMMUTABLE))
-                .build())
+            session?.cancelMirrorRequest()
         }
     }
 

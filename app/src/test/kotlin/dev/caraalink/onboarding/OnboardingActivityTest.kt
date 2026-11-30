@@ -88,6 +88,30 @@ class OnboardingActivityTest {
         val service = info.services.single { it.name == "dev.caraalink.service.UsbLinkForegroundService" }
 
         assertTrue(service.foregroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0)
+        org.junit.Assert.assertEquals(
+            0,
+            service.foregroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+        )
+    }
+
+    @Test
+    fun `manifest omits high-risk spyware and dropper permissions`() {
+        val application = RuntimeEnvironment.getApplication()
+        val perms = application.packageManager.getPackageInfo(
+            application.packageName,
+            PackageManager.GET_PERMISSIONS,
+        ).requestedPermissions.orEmpty().toSet()
+
+        org.junit.Assert.assertFalse(Manifest.permission.REQUEST_INSTALL_PACKAGES in perms)
+        org.junit.Assert.assertFalse(Manifest.permission.ACCESS_FINE_LOCATION in perms)
+        org.junit.Assert.assertFalse(Manifest.permission.ACCESS_COARSE_LOCATION in perms)
+        org.junit.Assert.assertFalse(Manifest.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION in perms)
+
+        val services = application.packageManager.getPackageInfo(
+            application.packageName,
+            PackageManager.GET_SERVICES,
+        ).services.orEmpty().map { it.name }.toSet()
+        org.junit.Assert.assertFalse("dev.caraalink.widgets.MediaListenerService" in services)
     }
 
     private fun findTextWithSuffix(view: View, text: String): TextView? {

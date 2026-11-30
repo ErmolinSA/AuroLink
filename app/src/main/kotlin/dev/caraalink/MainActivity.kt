@@ -59,7 +59,6 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "MainActivity"
         private const val PREF_ONBOARDING_SHOWN = "onboarding_shown"
-        private const val PREF_LOCATION_ASKED = "location_permission_asked"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -100,7 +99,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, getString(R.string.main_restarted_after_crash, summary), Toast.LENGTH_LONG).show()
         }
         render()
-        val openedOnboarding = maybeShowOnboarding()
+        maybeShowOnboarding()
         maybeAutoStartOnAttach(intent, recreated = savedInstanceState != null)
         maybeStartAaTls(intent)
         val updateDownloadPending = dev.caraalink.update.UpdateChecker.resumePendingDownload(this)
@@ -110,24 +109,6 @@ class MainActivity : Activity() {
             } else {
                 dev.caraalink.update.UpdateChecker.checkIfDue(this)
             }
-        }
-        val hasAnyLocation =
-            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-                checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val prefs = getPreferences(MODE_PRIVATE)
-        if (!openedOnboarding &&
-            intent?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED &&
-            !hasAnyLocation &&
-            !prefs.getBoolean(PREF_LOCATION_ASKED, false)
-        ) {
-            prefs.edit().putBoolean(PREF_LOCATION_ASKED, true).apply()
-            requestPermissions(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION,
-                ),
-                8,
-            )
         }
     }
 

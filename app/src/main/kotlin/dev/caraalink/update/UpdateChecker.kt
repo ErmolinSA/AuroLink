@@ -4,16 +4,12 @@ import android.app.AlertDialog
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.DownloadManager
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
-import androidx.core.content.FileProvider
 import dev.caraalink.BuildConfig
 import dev.caraalink.R
 import dev.caraalink.diagnostics.DiagnosticLogger
@@ -72,11 +68,7 @@ object UpdateChecker {
         }, "UpdatePrune").apply { isDaemon = true }.start()
     }
 
-    @Volatile
-    private var downloadInFlight = false
-    private val observedDownloadIds = mutableSetOf<Long>()
-
-    /** [apkUrl] is null if the release has no `.apk` asset attached (nothing to auto-download). */
+    /** [apkUrl] is null if the release has no `.apk` asset attached. */
     private data class UpdateInfo(val title: String, val htmlUrl: String, val apkUrl: String?)
 
     private fun logger(context: Context) = DiagnosticLogger(context.applicationContext, "update-checker")
@@ -212,18 +204,12 @@ object UpdateChecker {
         notify(context.applicationContext, info)
         val activity = context as? android.app.Activity ?: return
         if (activity.isFinishing || activity.isDestroyed) return
-        val hasSafeApk = isSafeHttpsUrl(info.apkUrl)
+        val targetUrl = info.htmlUrl.takeIf { isSafeHttpsUrl(it) } ?: return
         AlertDialog.Builder(activity)
             .setTitle(info.title)
-            .setMessage(
-                activity.getString(if (hasSafeApk) R.string.update_install_now else R.string.update_no_apk),
-            )
+            .setMessage(activity.getString(R.string.update_no_apk))
             .setPositiveButton(R.string.update_download) { _, _ ->
-                if (hasSafeApk) {
-                    downloadAndInstall(activity, info.apkUrl!!, info.title)
-                } else if (isSafeHttpsUrl(info.htmlUrl)) {
-                    openPage(activity, info.htmlUrl)
-                }
+                openPage(activity, targetUrl)
             }
             .setNegativeButton(R.string.update_later, null)
             .show()
@@ -234,103 +220,19 @@ object UpdateChecker {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
-    private fun downloadAndInstall(context: Context, apkUrl: String, title: String) {
-        if (!isSafeHttpsUrl(apkUrl)) return
-        val appContext = context.applicationContext
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !appContext.packageManager.canRequestPackageInstalls()) {
-            toast(appContext, appContext.getString(R.string.update_allow_unknown_sources))
-            runCatching {
-                context.startActivity(
-                    Intent(
-                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:${appContext.packageName}"),
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-            }
-            return
-        }
-        if (resumePendingDownload(context)) return
-        if (downloadInFlight) {
-            toast(appContext, appContext.getString(R.string.update_downloading))
-            return
-        }
-        val baseDir = appContext.getExternalFilesDir(null) ?: run {
-            toast(appContext, appContext.getString(R.string.update_download_failed))
-            return
-        }
-        val dir = File(baseDir, "updates").apply { mkdirs() }
-        val dest = File(dir, "update-${System.currentTimeMillis()}.apk")
-        val request = DownloadManager.Request(Uri.parse(apkUrl))
-            .setTitle(title)
-            .setDescription(appContext.getString(R.string.update_downloading))
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationUri(Uri.fromFile(dest))
-        val manager = appContext.getSystemService(DownloadManager::class.java) ?: run {
-            toast(appContext, appContext.getString(R.string.update_download_failed))
-            return
-        }
-        downloadInFlight = true
-        val id = runCatching { manager.enqueue(request) }.getOrElse {
-            downloadInFlight = false
-            toast(appContext, appContext.getString(R.string.update_download_failed))
-            return
-        }
-        androidx.preference.PreferenceManager.getDefaultSharedPreferences(appContext).edit()
-            .putLong(PREF_DOWNLOAD_ID, id)
-            .putString(PREF_DOWNLOAD_PATH, dest.path)
-            .putString(PREF_DOWNLOAD_TITLE, title)
-            .commit()
-        registerDownloadReceiver(appContext, id)
-        logger(appContext).log("downloading update APK from $apkUrl (id=$id, dest=${dest.name})")
-    }
-
+    /** Clears any legacy in-app download state left from earlier versions (updates now open GitHub in browser). */
     fun resumePendingDownload(context: Context): Boolean {
         val appContext = context.applicationContext
         val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(appContext)
-        val id = prefs.getLong(PREF_DOWNLOAD_ID, -1L)
-        if (id < 0L) return false
-        val path = prefs.getString(PREF_DOWNLOAD_PATH, null)
-        if (path.isNullOrBlank()) {
+        val hadPending = prefs.contains(PREF_DOWNLOAD_ID) || prefs.contains(PREF_DOWNLOAD_PATH)
+        if (hadPending) {
+            prefs.getString(PREF_DOWNLOAD_PATH, null)?.let { runCatching { File(it).delete() } }
             clearPendingDownload(appContext)
-            return false
         }
-        val dest = File(path)
-        val title = prefs.getString(PREF_DOWNLOAD_TITLE, null) ?: appContext.getString(R.string.app_name)
-        val manager = appContext.getSystemService(DownloadManager::class.java) ?: return true
-        when (queryDownloadStatus(manager, id)) {
-            DownloadManager.STATUS_SUCCESSFUL -> {
-                if (!dest.exists() || dest.length() == 0L) {
-                    clearPendingDownload(appContext)
-                    return false
-                }
-                downloadInFlight = false
-                val activity = context as? android.app.Activity
-                if (activity != null && !activity.isFinishing && !activity.isDestroyed &&
-                    launchDownloadedInstall(activity, dest)
-                ) {
-                    clearPendingDownload(appContext)
-                } else {
-                    notifyInstallReady(appContext, title)
-                }
-                return true
-            }
-            DownloadManager.STATUS_PENDING,
-            DownloadManager.STATUS_PAUSED,
-            DownloadManager.STATUS_RUNNING -> {
-                downloadInFlight = true
-                registerDownloadReceiver(appContext, id)
-                return true
-            }
-            else -> {
-                dest.delete()
-                clearPendingDownload(appContext)
-                return false
-            }
-        }
+        return false
     }
 
     private fun clearPendingDownload(context: Context) {
-        downloadInFlight = false
         androidx.preference.PreferenceManager.getDefaultSharedPreferences(context).edit()
             .remove(PREF_DOWNLOAD_ID)
             .remove(PREF_DOWNLOAD_PATH)
@@ -338,49 +240,6 @@ object UpdateChecker {
             .apply()
         context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID_INSTALL_READY)
     }
-
-    private fun launchDownloadedInstall(context: Context, dest: File): Boolean = runCatching {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
-        val install = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        context.startActivity(install)
-        true
-    }.getOrDefault(false)
-
-    private fun registerDownloadReceiver(context: Context, id: Long) {
-        synchronized(observedDownloadIds) {
-            if (!observedDownloadIds.add(id)) return
-        }
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context, intent: Intent) {
-                if (intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1) != id) return
-                runCatching { context.unregisterReceiver(this) }
-                synchronized(observedDownloadIds) { observedDownloadIds.remove(id) }
-                resumePendingDownload(context)
-            }
-        }
-        runCatching {
-            androidx.core.content.ContextCompat.registerReceiver(
-                context,
-                receiver,
-                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                androidx.core.content.ContextCompat.RECEIVER_EXPORTED,
-            )
-        }.onFailure {
-            synchronized(observedDownloadIds) { observedDownloadIds.remove(id) }
-            logger(context).log("could not register update completion receiver: $it")
-        }
-    }
-
-    private fun queryDownloadStatus(manager: DownloadManager, downloadId: Long): Int? =
-        runCatching {
-            manager.query(DownloadManager.Query().setFilterById(downloadId))?.use { cursor ->
-                if (!cursor.moveToFirst()) return@use null
-                val index = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                if (index >= 0) cursor.getInt(index) else null
-            }
-        }.getOrNull()
 
     private fun ensureChannel(context: Context): NotificationManager? {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return null
@@ -390,27 +249,6 @@ object UpdateChecker {
             )
         }
         return manager
-    }
-
-    private fun notifyInstallReady(context: Context, title: String) {
-        val manager = ensureChannel(context) ?: return
-        val intent = Intent(context, dev.caraalink.MainActivity::class.java)
-            .putExtra(EXTRA_INSTALL_DOWNLOADED_UPDATE, true)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            NOTIFICATION_ID_INSTALL_READY,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(dev.caraalink.R.drawable.ic_tile_settings)
-            .setContentTitle(title)
-            .setContentText(context.getString(R.string.update_tap_to_install))
-            .setContentIntent(pendingIntent)
-            .setAutoCancel(true)
-            .build()
-        manager.notify(NOTIFICATION_ID_INSTALL_READY, notification)
     }
 
     private fun notify(context: Context, info: UpdateInfo) {

@@ -109,10 +109,6 @@
         <Preference
             android:key="car_background_reset"
             android:title="@string/pref_background_reset_title" />
-        <Preference
-            android:key="notification_access"
-            android:title="@string/pref_now_playing_title"
-            android:summary="@string/pref_now_playing_summary" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="@string/pref_connection_category">

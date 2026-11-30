@@ -1,18 +1,24 @@
 package dev.caraalink.aa
 
 import android.content.Context
-import dev.caraalink.video.WeatherProvider
+import android.content.res.Configuration
 import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 
-/** Day/night for AA's night-mode sensor, from the sun's position at the phone's last known location. */
+/** Day/night for AA's night-mode sensor, following the phone's system dark theme (no GPS needed). */
 object NightMode {
 
-    /** Null when there's no location, so nothing is sent and AA keeps its own default. */
-    fun current(context: Context): Boolean? =
-        WeatherProvider.lastLocation(context)?.let { isNight(it.latitude, it.longitude, System.currentTimeMillis()) }
+    /** Mirrors Android's own system night mode so AA matches day/night without location permission. */
+    fun current(context: Context): Boolean? {
+        val mask = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        return when (mask) {
+            Configuration.UI_MODE_NIGHT_YES -> true
+            Configuration.UI_MODE_NIGHT_NO -> false
+            else -> null
+        }
+    }
 
     /** Sun below the standard sunset altitude (-0.833°). Low-precision Astronomical Almanac formula. */
     fun isNight(latitude: Double, longitude: Double, epochMillis: Long): Boolean {

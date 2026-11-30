@@ -303,13 +303,7 @@ class AaSessionProbe(
     private var audioPlayer: AaAudioPlayer? = null
 
     @Volatile
-    private var guidancePlayer: AaPcmAudioPlayer? = null
-
-    @Volatile
     private var systemPlayer: AaPcmAudioPlayer? = null
-
-    @Volatile
-    private var guidanceActive = false
 
     @Volatile
     private var audioFocusController: AaAudioFocusController? = null
@@ -795,12 +789,15 @@ class AaSessionProbe(
                         if (phoneMediaAudio && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO) {
                             val sp = getOrCreateSystemPlayer()
                             executeSafe(guidanceExecutor) { sp.onStreamStart() }
+                        } else if (!phoneMediaAudio && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO) {
+                            val ap = getOrCreateAudioPlayer()
+                            executeSafe(audioExecutor) { ap.onMediaStart() }
                         } else if (!phoneMediaAudio && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO) {
-                            val gp = getOrCreateGuidancePlayer()
-                            executeSafe(guidanceExecutor) { gp.onStreamStart() }
+                            val ap = getOrCreateAudioPlayer()
+                            executeSafe(guidanceExecutor) { ap.onOverlayStart(isGuidance = true) }
                         } else if (!phoneMediaAudio && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO) {
-                            val sp = getOrCreateSystemPlayer()
-                            executeSafe(guidanceExecutor) { sp.onStreamStart() }
+                            val ap = getOrCreateAudioPlayer()
+                            executeSafe(guidanceExecutor) { ap.onOverlayStart(isGuidance = false) }
                         }
                     } else if (chId == AaFraming.MSG_MEDIA_STOP &&
                         (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_MEDIA_AUDIO ||
@@ -817,9 +814,9 @@ class AaSessionProbe(
                                     executeSafe(audioExecutor) { audioPlayer?.pauseAndReset() }
                                 }
                             AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO ->
-                                executeSafe(guidanceExecutor) { guidancePlayer?.pauseAndReset() }
+                                executeSafe(guidanceExecutor) { audioPlayer?.onOverlayStop(isGuidance = true) }
                             AaServiceDiscovery.CHANNEL_MEDIA_SINK_SYSTEM_AUDIO ->
-                                executeSafe(guidanceExecutor) { systemPlayer?.pauseAndReset() }
+                                executeSafe(guidanceExecutor) { audioPlayer?.onOverlayStop(isGuidance = false) }
                             AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE -> {
                                 stopMicCapture()
                             }
@@ -864,11 +861,7 @@ class AaSessionProbe(
                         } else if (chId == AaFraming.MSG_MEDIA_CODEC_CONFIG) {
                             logger.log("RX MEDIA_CODEC_CONFIG on MEDIA_SINK_MEDIA_AUDIO (${chBody.size}B)")
                             if (chBody.isNotEmpty()) {
-                                val player = audioPlayer
-                                    ?: AaAudioPlayer(context, sampleRate = 48_000, channelCount = 2, preview = config.preview).also {
-                                        if (guidanceActive) it.setDucked(true)
-                                        audioPlayer = it
-                                    }
+                                val player = getOrCreateAudioPlayer()
                                 acknowledgeInline = false
                                 executeSafe(audioExecutor, task = { player.setCodecConfig(chBody) },
                                     after = { sendAvAck(channel, message.channelId) })
@@ -887,14 +880,12 @@ class AaSessionProbe(
                         var acknowledgeInline = true
                         if (!phoneMediaAudio && chId == AaFraming.MSG_MEDIA_DATA && chBody.size > 8) {
                             val pcm = chBody.copyOfRange(8, chBody.size)
-                            val player = if (message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO) {
-                                getOrCreateGuidancePlayer()
-                            } else {
-                                getOrCreateSystemPlayer()
-                            }
+                            val isGuidance = message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_GUIDANCE_AUDIO
+                            val player = getOrCreateAudioPlayer()
                             acknowledgeInline = false
-                            executeSafe(guidanceExecutor, task = { player.feed(pcm) },
-                                after = { sendAvAck(channel, message.channelId) })
+                            executeSafe(guidanceExecutor, task = {
+                                player.feedOverlayPcm(pcm, srcSampleRate = 16_000, isGuidance = isGuidance)
+                            }, after = { sendAvAck(channel, message.channelId) })
                         }
                         if (acknowledgeInline) sendAvAck(channel, message.channelId)
                     } else if (message.channelId == AaServiceDiscovery.CHANNEL_BLUETOOTH &&
@@ -1069,7 +1060,6 @@ class AaSessionProbe(
             isConnectionActive = false
             activeChannel = null
             negotiatedConfig = null
-            guidanceActive = false
             cachedCodecConfig = null
             cachedKeyframe = null
             hasReceivedVideo = false
@@ -1078,8 +1068,6 @@ class AaSessionProbe(
             audioFocusController?.stop()
             audioFocusController = null
             stopMicCapture()
-            guidancePlayer?.stop()
-            guidancePlayer = null
             systemPlayer?.stop()
             systemPlayer = null
             audioPlayer?.setDucked(false)
@@ -1098,19 +1086,13 @@ class AaSessionProbe(
         current?.stop()
     }
 
-    private fun getOrCreateGuidancePlayer(): AaPcmAudioPlayer =
-        guidancePlayer ?: AaPcmAudioPlayer(
+    private fun getOrCreateAudioPlayer(): AaAudioPlayer =
+        audioPlayer ?: AaAudioPlayer(
             context = context,
-            sampleRate = 16_000,
-            channelCount = 1,
-            usage = android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
-            contentType = android.media.AudioAttributes.CONTENT_TYPE_SPEECH,
+            sampleRate = 48_000,
+            channelCount = 2,
             preview = config.preview,
-            onPlaybackActiveChanged = { active ->
-                guidanceActive = active
-                executeSafe(audioExecutor) { audioPlayer?.setDucked(active) }
-            },
-        ).also { guidancePlayer = it }
+        ).also { audioPlayer = it }
 
     private fun getOrCreateSystemPlayer(): AaPcmAudioPlayer =
         systemPlayer ?: AaPcmAudioPlayer(

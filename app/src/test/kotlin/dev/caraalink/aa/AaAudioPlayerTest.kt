@@ -172,4 +172,24 @@ class AaAudioPlayerTest {
             player.stop()
         }
     }
+
+    @Test
+    fun `guidance overlay while music is streaming never stops or recreates AudioTrack`() {
+        val player = AaAudioPlayer(RuntimeEnvironment.getApplication(), 48_000, 2)
+        val track = mock(android.media.AudioTrack::class.java)
+        AaAudioPlayer::class.java.getDeclaredField("track").apply { isAccessible = true; set(player, track) }
+        AaAudioPlayer::class.java.getDeclaredField("trackStarted").apply { isAccessible = true; setBoolean(player, true) }
+        try {
+            player.onMediaStart()
+            player.onOverlayStart(isGuidance = true)
+            player.feedOverlayPcm(byteArrayOf(0x10, 0x05, 0x20, 0x05), srcSampleRate = 16_000, isGuidance = true)
+            player.onOverlayStop(isGuidance = true)
+
+            org.mockito.Mockito.verify(track, org.mockito.Mockito.never()).stop()
+            org.mockito.Mockito.verify(track, org.mockito.Mockito.never()).pause()
+            org.mockito.Mockito.verify(track, org.mockito.Mockito.never()).release()
+        } finally {
+            player.stop()
+        }
+    }
 }

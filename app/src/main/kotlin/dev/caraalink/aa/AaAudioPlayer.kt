@@ -35,6 +35,7 @@ class AaAudioPlayer(
         private const val DUCKED_GAIN = 0.25f
         internal const val PREBUFFER_MS = 200
         internal const val REBUFFER_COOLDOWN_MS = 2_000L
+        private const val MEDIA_ACTIVE_WINDOW_MS = 350L
 
         internal fun gainForDucked(ducked: Boolean): Float = if (ducked) DUCKED_GAIN else 1.0f
 
@@ -43,11 +44,16 @@ class AaAudioPlayer(
     }
 
     private val appContext = context.applicationContext
+    private val mixer = AaAudioMixer()
     private var codec: MediaCodec? = null
     @Volatile
     private var track: AudioTrack? = null
     private var trackStarted = false
     private var ducked = false
+    @Volatile
+    private var mediaStreamOpen = false
+    @Volatile
+    private var lastMediaFeedMs = 0L
     @Volatile
     private var released = false
     private val prebuffer = java.io.ByteArrayOutputStream()
@@ -80,7 +86,8 @@ class AaAudioPlayer(
         if (released) return
         if (codec != null && track != null && csd0.contentEquals(lastCsd0)) return
         lastCsd0 = csd0.copyOf()
-        stopInternal(clearCsd = false)
+        codec?.let { runCatching { it.stop() }; runCatching { it.release() } }
+        codec = null
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
             setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
         }
@@ -94,7 +101,8 @@ class AaAudioPlayer(
             logger.log("AAC decoder init failed: $it")
         }.getOrNull() ?: return
 
-        val t = createTrack(sampleRate, channelCount) ?: run {
+        val existingTrack = track
+        val t = existingTrack ?: createTrack(sampleRate, channelCount) ?: run {
             runCatching { c.stop() }
             runCatching { c.release() }
             return
@@ -102,7 +110,9 @@ class AaAudioPlayer(
 
         codec = c
         track = t
-        trackStarted = false
+        if (existingTrack == null) {
+            trackStarted = false
+        }
         lastUnderrunCount = safeUnderrunCount(t)
         lastRebufferAtMs = 0L
         prebuffer.reset()
@@ -176,8 +186,10 @@ class AaAudioPlayer(
         if (preview) {
             val speaker = devices?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
             if (speaker != null) {
-                runCatching { t.preferredDevice = speaker }
-                logger.log("AA audio (preview) -> built-in speaker (forced)")
+                if (t.preferredDevice?.id != speaker.id) {
+                    runCatching { t.preferredDevice = speaker }
+                    logger.log("AA audio (preview) -> built-in speaker (forced)")
+                }
             } else {
                 logger.log("AA audio (preview) -> default routing (no built-in speaker device found)")
             }
@@ -189,14 +201,18 @@ class AaAudioPlayer(
         } else null
         when {
             btTarget != null -> {
-                runCatching { t.preferredDevice = btTarget }
-                logger.log("AA audio -> Bluetooth (${btTarget.productName}, type=${btTarget.type})")
+                if (t.preferredDevice?.id != btTarget.id) {
+                    runCatching { t.preferredDevice = btTarget }
+                    logger.log("AA audio -> Bluetooth (${btTarget.productName}, type=${btTarget.type})")
+                }
             }
             else -> {
                 val speaker = devices?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 if (speaker != null) {
-                    runCatching { t.preferredDevice = speaker }
-                    logger.log("AA audio -> built-in speaker (no Bluetooth media device found/wanted)")
+                    if (t.preferredDevice?.id != speaker.id) {
+                        runCatching { t.preferredDevice = speaker }
+                        logger.log("AA audio -> built-in speaker (no Bluetooth media device found/wanted)")
+                    }
                 } else {
                     logger.log("AA audio -> default routing (no built-in speaker device found)")
                 }
@@ -248,16 +264,115 @@ class AaAudioPlayer(
         }
     }
 
+    /** Marks the media AAC channel active (called on MSG_MEDIA_START). */
+    @Synchronized
+    fun onMediaStart() {
+        mediaStreamOpen = true
+        lastMediaFeedMs = SystemClock.elapsedRealtime()
+        track?.let { lastUnderrunCount = safeUnderrunCount(it) }
+    }
+
+    /** Marks a guidance or system PCM overlay active without opening a second AudioTrack. */
+    fun onOverlayStart(isGuidance: Boolean) {
+        if (released) return
+        mixer.onOverlayStart(isGuidance)
+    }
+
+    /**
+     * Feeds 16-bit LE mono PCM from AA GUIDANCE or SYSTEM channel into the software mixer.
+     * When music is actively playing, this only queues resampled samples for sample-accurate
+     * mixing inside [feed] (zero AudioTrack calls). When music is idle/paused, writes directly
+     * to the same single `USAGE_MEDIA` AudioTrack so navigation prompts always speak cleanly.
+     */
+    fun feedOverlayPcm(pcm16Le: ByteArray, srcSampleRate: Int = 16_000, isGuidance: Boolean = true) {
+        if (released || pcm16Le.isEmpty()) return
+        mixer.appendMonoPcm(
+            pcm16Le = pcm16Le,
+            srcRate = srcSampleRate,
+            dstRate = sampleRate,
+            dstChannels = channelCount,
+            isGuidance = isGuidance,
+        )
+        if (isMediaActivelyStreaming()) return
+        drainOverlayDirect()
+    }
+
+    /** Marks a guidance or system PCM overlay ended without stopping the shared AudioTrack. */
+    fun onOverlayStop(isGuidance: Boolean) {
+        mixer.onOverlayStop(isGuidance)
+        if (released || isMediaActivelyStreaming()) return
+        drainOverlayDirect(appendTailSilence = true)
+    }
+
+    private fun isMediaActivelyStreaming(): Boolean {
+        if (!mediaStreamOpen) return false
+        val last = lastMediaFeedMs
+        return last != 0L && (SystemClock.elapsedRealtime() - last) < MEDIA_ACTIVE_WINDOW_MS
+    }
+
+    @Synchronized
+    private fun drainOverlayDirect(appendTailSilence: Boolean = false) {
+        if (released || isMediaActivelyStreaming()) return
+        val t = track ?: createTrack(sampleRate, channelCount)?.also {
+            track = it
+            lastUnderrunCount = safeUnderrunCount(it)
+            registerDeviceCallbackIfNeeded()
+        } ?: return
+        while (!released && !isMediaActivelyStreaming()) {
+            val chunk = mixer.drainOverlayPcm() ?: break
+            if (!writeDirectPcm(t, chunk)) return
+        }
+        if (appendTailSilence && trackStarted && !released && !isMediaActivelyStreaming()) {
+            // Pad ~160 ms of silence so Bluetooth A2DP finishes speaking the final syllable
+            // cleanly without calling AudioTrack.stop() (which triggers Android 17 invalidation).
+            val silenceBytes = sampleRate.coerceAtLeast(8000) * channelCount.coerceIn(1, 2) * 2 * 160 / 1000
+            writeDirectPcm(t, ByteArray(silenceBytes))
+        }
+    }
+
+    private fun writeDirectPcm(t: AudioTrack, pcm: ByteArray): Boolean {
+        return try {
+            if (!trackStarted) {
+                val written = t.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+                if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                    recoverDeadAudioTrack(t)
+                    return false
+                }
+                t.play()
+                trackStarted = true
+                lastUnderrunCount = safeUnderrunCount(t)
+                if (written >= 0 && written < pcm.size) {
+                    val rem = t.write(pcm, written, pcm.size - written)
+                    if (rem == AudioTrack.ERROR_DEAD_OBJECT) {
+                        recoverDeadAudioTrack(t)
+                        return false
+                    }
+                }
+            } else {
+                val written = t.write(pcm, 0, pcm.size)
+                if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                    recoverDeadAudioTrack(t)
+                    return false
+                }
+            }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "direct overlay PCM write failed", e)
+            false
+        }
+    }
+
     /** Called on AA MSG_MEDIA_STOP to pause/flush playback and avoid stale prebuffer bleed. */
     @Synchronized
     fun pauseAndReset() {
+        mediaStreamOpen = false
         runCatching { codec?.flush() }
         val t = track
-        if (t != null && trackStarted) {
+        if (t != null && trackStarted && !mixer.isGuidanceOpen() && !mixer.hasBufferedAudio()) {
             runCatching { t.pause() }
             runCatching { t.flush() }
+            trackStarted = false
         }
-        trackStarted = false
         lastUnderrunCount = t?.let(::safeUnderrunCount) ?: 0
         lastRebufferAtMs = 0L
         prebuffer.reset()
@@ -266,6 +381,8 @@ class AaAudioPlayer(
     @Synchronized
     fun feed(aacFrame: ByteArray) {
         if (released) return
+        mediaStreamOpen = true
+        lastMediaFeedMs = SystemClock.elapsedRealtime()
         val c = codec ?: return
         var t = track ?: createTrack(sampleRate, channelCount)?.also {
             track = it
@@ -336,6 +453,7 @@ class AaAudioPlayer(
                 out.limit(bufferInfo.offset + bufferInfo.size)
                 val pcm = ByteArray(bufferInfo.size)
                 out.get(pcm)
+                mixer.mixIntoMediaPcm(pcm)
                 if (trackStarted) {
                     // If AudioTrack ran dry under heavy navigation/BT jitter, rebuild the
                     // prebuffer cushion once (rate-limited) instead of staying stuck at
@@ -406,10 +524,13 @@ class AaAudioPlayer(
         track?.let { runCatching { it.stop() }; runCatching { it.release() } }
         track = null
         trackStarted = false
+        mediaStreamOpen = false
+        lastMediaFeedMs = 0L
         lastUnderrunCount = 0
         lastRebufferAtMs = 0L
         droppedInputFrames = 0L
         prebuffer.reset()
+        mixer.reset()
         if (clearCsd) lastCsd0 = null
     }
 

@@ -97,6 +97,7 @@ class OnboardingActivityTest {
     @Test
     fun `manifest omits high-risk spyware and dropper permissions`() {
         val application = RuntimeEnvironment.getApplication()
+        org.junit.Assert.assertEquals("dev.aurolink.app", application.packageName)
         val perms = application.packageManager.getPackageInfo(
             application.packageName,
             PackageManager.GET_PERMISSIONS,

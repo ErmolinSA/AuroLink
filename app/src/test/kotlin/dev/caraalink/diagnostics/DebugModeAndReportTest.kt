@@ -80,7 +80,7 @@ class DebugModeAndReportTest {
     fun `messenger export resolves Telegram and MAX packages and falls back cleanly when absent`() {
         val app = RuntimeEnvironment.getApplication()
         val logger = DiagnosticLogger(app, "export") { file ->
-            Uri.parse("content://dev.caraalink.fileprovider/internal_logs/${file.name}")
+            Uri.parse("content://${app.packageName}.fileprovider/internal_logs/${file.name}")
         }
         logger.log("line for messenger export")
         val report = DiagnosticLogger.createFullReportFile(app)

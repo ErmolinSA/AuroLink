@@ -15,11 +15,11 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "dev.caraalink"
+        applicationId = "dev.aurolink.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.2.0"
+        versionCode = 8
+        versionName = "1.2.1"
         buildConfigField("String", "GIT_SHA", "\"${gitSha()}\"")
     }
 

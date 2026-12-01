@@ -53,6 +53,7 @@
     <string name="pref_connection_diagnostics_title">Диагностика подключения</string>
     <string name="pref_connection_diagnostics_summary">Состояние USB, объём трафика и попытки переподключения</string>
     <string name="main_start_head_unit_server">Запустить Android Auto</string>
+    <string name="main_reconnect_usb">Подключить USB</string>
     <string name="main_setup_checklist">Настройка разрешений</string>
     <string name="main_connection_diagnostics">Диагностика подключения</string>
     <string name="main_check_updates">Проверить обновления</string>

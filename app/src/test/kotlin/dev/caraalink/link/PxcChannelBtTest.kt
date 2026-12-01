@@ -73,4 +73,25 @@ class PxcChannelBtTest {
         CarScreenInfo.clearBluetoothAddress()
         assertNull(CarScreenInfo.bluetoothAddress)
     }
+
+    @Test
+    fun `logs full CLIENT_INFO JSON beyond 300 chars without truncating tail fields`() {
+        val app = RuntimeEnvironment.getApplication()
+        DiagnosticLogger.clearAll(app)
+        val logger = DiagnosticLogger(app, "pxc-client-info-full")
+        val pxc = PxcChannel(
+            logger = logger,
+            onClientInfo = {},
+        )
+        val stream = FakeStream(localId = 3)
+        pxc.onOpen(stream)
+        pxc.onData(stream, pxcPacket(0x10000))
+        val padding = "x".repeat(600)
+        val json = """{"HUName":"TestHU","pad":"$padding","wifiDirectSupported":true,"tailMarker":"END_OF_CLIENT_INFO"}"""
+        pxc.onData(stream, pxcPacket(PxcChannel.CLIENT_INFO, json.toByteArray()))
+
+        val logged = logger.latestLogFile().readText()
+        assertTrue("Expected full CLIENT_INFO tailMarker in log, got: $logged", logged.contains("END_OF_CLIENT_INFO"))
+        assertTrue("Expected wifiDirectSupported in log", logged.contains("wifiDirectSupported"))
+    }
 }

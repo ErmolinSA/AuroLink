@@ -53,6 +53,7 @@
     <string name="pref_connection_diagnostics_title">Connection diagnostics</string>
     <string name="pref_connection_diagnostics_summary">Live USB phase, byte counters, and reconnect attempts</string>
     <string name="main_start_head_unit_server">Start head unit server</string>
+    <string name="main_reconnect_usb">Connect USB</string>
     <string name="main_setup_checklist">Setup checklist</string>
     <string name="main_connection_diagnostics">Connection diagnostics</string>
     <string name="main_check_updates">Check for updates</string>

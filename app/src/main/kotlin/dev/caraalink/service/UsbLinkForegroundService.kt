@@ -91,7 +91,7 @@ class UsbLinkForegroundService : Service() {
             val runnable = Runnable {
                 Log.i(TAG, "detachStopRunnable: still unplugged after 30s, stopping")
                 stopping = true
-                stopSelfCleanly()
+                stopSelfCleanly(resetToDisconnected = true)
             }
             detachStopRunnable = runnable
             handler.postDelayed(runnable, 30_000L)
@@ -130,7 +130,7 @@ class UsbLinkForegroundService : Service() {
             ACTION_STOP -> {
                 Log.i(TAG, "onStartCommand: ACTION_STOP")
                 stopping = true
-                stopSelfCleanly()
+                stopSelfCleanly(resetToDisconnected = true)
             }
         }
         return START_NOT_STICKY
@@ -200,15 +200,24 @@ class UsbLinkForegroundService : Service() {
         p.start(accessory)
     }
 
+    private fun resolveLiveAccessory(fallback: UsbAccessory): UsbAccessory {
+        val live = runCatching {
+            getSystemService(UsbManager::class.java)?.accessoryList?.firstOrNull()
+        }.getOrNull()
+        return live ?: fallback
+    }
+
     private fun beginSession(accessory: UsbAccessory) {
-        Log.i(TAG, "beginSession: ${accessory.manufacturer}/${accessory.model}")
+        val targetAccessory = resolveLiveAccessory(accessory)
+        pendingAccessory = targetAccessory
+        Log.i(TAG, "beginSession: ${targetAccessory.manufacturer}/${targetAccessory.model}")
         sniffer?.stop()
         sniffer = null
         adbProbe?.stop()
         adbProbe = null
         session?.stop()
         lateinit var s: CarSession
-        s = CarSession(this, accessory, phoneActions) { reason ->
+        s = CarSession(this, targetAccessory, phoneActions) { reason ->
             handler.post {
                 if (session !== s) return@post
                 Log.i(TAG, "session ended: $reason")
@@ -357,25 +366,29 @@ class UsbLinkForegroundService : Service() {
     private fun scheduleTransportReconnect() {
         val accessory = pendingAccessory ?: return
         if (transportReconnectAttempts >= MAX_TRANSPORT_RECONNECT_ATTEMPTS) {
-            Log.w(TAG, "scheduleTransportReconnect: giving up after $transportReconnectAttempts attempts")
-            stopSelfCleanly()
+            val stillAttached = runCatching {
+                getSystemService(UsbManager::class.java)?.accessoryList?.isNotEmpty() == true
+            }.getOrDefault(false)
+            Log.w(TAG, "scheduleTransportReconnect: giving up after $transportReconnectAttempts attempts (stillAttached=$stillAttached)")
+            stopSelfCleanly(resetToDisconnected = !stillAttached)
             return
         }
         transportReconnectAttempts++
         ConnectionStateHolder.update {
             it.copy(phase = ConnectionPhase.RECONNECTING, reconnectAttempts = transportReconnectAttempts)
         }
-        val delayMs = TRANSPORT_RECONNECT_BASE_DELAY_MS * (1L shl (transportReconnectAttempts - 1))
+        val delayMs = (TRANSPORT_RECONNECT_BASE_DELAY_MS * (1L shl (transportReconnectAttempts - 1).coerceAtMost(4)))
+            .coerceAtMost(TRANSPORT_RECONNECT_MAX_DELAY_MS)
         Log.i(TAG, "scheduleTransportReconnect: attempt $transportReconnectAttempts in ${delayMs}ms")
         val runnable = Runnable {
             transportReconnectRunnable = null
-            if (!stopping) beginSession(accessory)
+            if (!stopping) beginSession(pendingAccessory ?: accessory)
         }
         transportReconnectRunnable = runnable
         handler.postDelayed(runnable, delayMs)
     }
 
-    private fun stopSelfCleanly() {
+    private fun stopSelfCleanly(resetToDisconnected: Boolean = false) {
         cancelCaptureNotification()
         stopping = true
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
@@ -387,6 +400,11 @@ class UsbLinkForegroundService : Service() {
         sniffer = null
         adbProbe?.stop()
         adbProbe = null
+        if (resetToDisconnected) {
+            ConnectionStateHolder.update {
+                it.copy(phase = ConnectionPhase.DISCONNECTED, lastError = null, reconnectAttempts = 0)
+            }
+        }
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -464,8 +482,9 @@ class UsbLinkForegroundService : Service() {
         private const val CHANNEL_ID = "usb_link"
         private const val NOTIFICATION_ID = 1
         private const val NOTIFICATION_ID_CAPTURE = 2
-        private const val MAX_TRANSPORT_RECONNECT_ATTEMPTS = 4
+        private const val MAX_TRANSPORT_RECONNECT_ATTEMPTS = 8
         private const val TRANSPORT_RECONNECT_BASE_DELAY_MS = 2_000L
+        private const val TRANSPORT_RECONNECT_MAX_DELAY_MS = 10_000L
 
         const val ACTION_START_SNIFFER = "dev.caraalink.service.action.START_SNIFFER"
         const val ACTION_START_ADB_PROBE = "dev.caraalink.service.action.START_ADB_PROBE"

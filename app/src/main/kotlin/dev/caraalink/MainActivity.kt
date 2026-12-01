@@ -3,8 +3,11 @@ package dev.caraalink
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -18,6 +21,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
@@ -30,6 +34,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.IntentCompat
 import com.google.android.material.button.MaterialButton
 import dev.caraalink.aa.AaSessionProbe
 import dev.caraalink.aa.AaTlsReceiver
@@ -59,9 +64,28 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "MainActivity"
         private const val PREF_ONBOARDING_SHOWN = "onboarding_shown"
+        private const val ACTION_USB_PERMISSION_SUFFIX = ".USB_PERMISSION"
+        private const val USB_RECONNECT_COOLDOWN_MS = 3_000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastUsbStartAttemptMs = 0L
+    private var usbPermissionReceiverRegistered = false
+
+    private fun usbPermissionAction(): String = "$packageName$ACTION_USB_PERMISSION_SUFFIX"
+
+    private val usbPermissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != usbPermissionAction()) return
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            val accessory = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
+                ?: attachedAccessory()
+            Log.i(TAG, "usbPermissionReceiver: granted=$granted accessory=${accessory?.manufacturer}/${accessory?.model}")
+            if (granted && accessory != null) {
+                startUsbSession(accessory)
+            }
+        }
+    }
     private var carImageView: ImageView? = null
     private var colorSwatchDot: View? = null
     private var colorSwatchLabel: TextView? = null
@@ -95,6 +119,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.i(TAG, "onCreate: launch intent action=${intent?.action} extras=${intent?.extras}")
+        registerUsbPermissionReceiver()
         dev.caraalink.diagnostics.CrashMarker.consumeLastCrash(this)?.let { summary ->
             Toast.makeText(this, getString(R.string.main_restarted_after_crash, summary), Toast.LENGTH_LONG).show()
         }
@@ -110,6 +135,14 @@ class MainActivity : Activity() {
                 dev.caraalink.update.UpdateChecker.checkIfDue(this)
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (usbPermissionReceiverRegistered) {
+            usbPermissionReceiverRegistered = false
+            runCatching { unregisterReceiver(usbPermissionReceiver) }
+        }
+        super.onDestroy()
     }
 
     override fun onStart() {
@@ -128,6 +161,65 @@ class MainActivity : Activity() {
         updateModeBadges()
         updateConnectionUi(ConnectionStateHolder.snapshot)
         refreshReadiness()
+        if (AppSettings.autoReconnectUsb(this)) {
+            maybeConnectAttachedAccessory(requestPermissionIfNeeded = false)
+        }
+    }
+
+    private fun registerUsbPermissionReceiver() {
+        if (usbPermissionReceiverRegistered) return
+        val filter = IntentFilter(usbPermissionAction())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(usbPermissionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(usbPermissionReceiver, filter)
+        }
+        usbPermissionReceiverRegistered = true
+    }
+
+    private fun attachedAccessory(): UsbAccessory? =
+        runCatching { getSystemService(UsbManager::class.java)?.accessoryList?.firstOrNull() }.getOrNull()
+
+    private fun startUsbSession(accessory: UsbAccessory) {
+        lastUsbStartAttemptMs = SystemClock.elapsedRealtime()
+        val serviceIntent = Intent(this, UsbLinkForegroundService::class.java)
+            .setAction(UsbLinkForegroundService.ACTION_START_SESSION)
+            .putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
+        startForegroundService(serviceIntent)
+    }
+
+    internal fun maybeConnectAttachedAccessory(
+        requestPermissionIfNeeded: Boolean,
+        respectCooldown: Boolean = true,
+    ): Boolean {
+        val phase = ConnectionStateHolder.snapshot.phase
+        if (phase != ConnectionPhase.DISCONNECTED && phase != ConnectionPhase.ERROR) return false
+        val usbManager = getSystemService(UsbManager::class.java) ?: return false
+        val accessory = attachedAccessory() ?: return false
+        val now = SystemClock.elapsedRealtime()
+        if (respectCooldown && lastUsbStartAttemptMs > 0L && now - lastUsbStartAttemptMs < USB_RECONNECT_COOLDOWN_MS) {
+            return false
+        }
+        return if (usbManager.hasPermission(accessory)) {
+            Log.i(TAG, "maybeConnectAttachedAccessory: reconnecting to attached ${accessory.manufacturer}/${accessory.model}")
+            startUsbSession(accessory)
+            true
+        } else if (requestPermissionIfNeeded) {
+            Log.i(TAG, "maybeConnectAttachedAccessory: requesting USB permission for ${accessory.manufacturer}/${accessory.model}")
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val pi = PendingIntent.getBroadcast(
+                this,
+                0,
+                Intent(usbPermissionAction()).setPackage(packageName),
+                flags,
+            )
+            usbManager.requestPermission(accessory, pi)
+            true
+        } else {
+            false
+        }
     }
 
     private fun maybeStartAaTls(intent: Intent?) {
@@ -208,10 +300,7 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION")
         val accessory = intent.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY) ?: return
         Log.i(TAG, "maybeAutoStartOnAttach: launched via attach intent, starting car session")
-        val serviceIntent = Intent(this, UsbLinkForegroundService::class.java)
-            .setAction(UsbLinkForegroundService.ACTION_START_SESSION)
-            .putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
-        startForegroundService(serviceIntent)
+        startUsbSession(accessory)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -602,10 +691,17 @@ class MainActivity : Activity() {
                 startService(Intent(this, UsbLinkForegroundService::class.java).setAction(UsbLinkForegroundService.ACTION_STOP))
             }
         } else {
-            primaryCta?.text = getString(R.string.main_start_head_unit_server)
-            primaryCta?.setOnClickListener {
-                HeadUnitServerLauncher.start(this)
-                mainHandler.postDelayed({ refreshReadiness() }, 1_800L)
+            if (attachedAccessory() != null) {
+                primaryCta?.text = getString(R.string.main_reconnect_usb)
+                primaryCta?.setOnClickListener {
+                    maybeConnectAttachedAccessory(requestPermissionIfNeeded = true, respectCooldown = false)
+                }
+            } else {
+                primaryCta?.text = getString(R.string.main_start_head_unit_server)
+                primaryCta?.setOnClickListener {
+                    HeadUnitServerLauncher.start(this)
+                    mainHandler.postDelayed({ refreshReadiness() }, 1_800L)
+                }
             }
             secondaryCta?.text = getString(R.string.main_setup_checklist)
             secondaryCta?.setOnClickListener { open(OnboardingActivity::class.java) }

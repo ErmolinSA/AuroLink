@@ -177,6 +177,60 @@ class UsbLinkForegroundServiceTest {
         }
     }
 
+    @Test
+    fun `exhausted reconnect with no attached accessory resets state to disconnected`() {
+        val controller = Robolectric.buildService(UsbLinkForegroundService::class.java).create()
+        val service = controller.get()
+        ConnectionStateHolder.update {
+            it.copy(phase = ConnectionPhase.ERROR, lastError = "openAccessory() returned null", reconnectAttempts = 8)
+        }
+        UsbLinkForegroundService::class.java.getDeclaredField("pendingAccessory").apply {
+            isAccessible = true
+            set(service, mock(UsbAccessory::class.java))
+        }
+        setReconnectAttempts(service, 8)
+        try {
+            UsbLinkForegroundService::class.java.getDeclaredMethod("scheduleTransportReconnect")
+                .apply { isAccessible = true }
+                .invoke(service)
+
+            assertEquals(ConnectionPhase.DISCONNECTED, ConnectionStateHolder.snapshot.phase)
+            assertEquals(null, ConnectionStateHolder.snapshot.lastError)
+            assertEquals(0, ConnectionStateHolder.snapshot.reconnectAttempts)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun `beginSession refreshes stale accessory from live UsbManager accessoryList`() {
+        val controller = Robolectric.buildService(UsbLinkForegroundService::class.java).create()
+        val service = controller.get()
+        val staleAccessory = mock(UsbAccessory::class.java)
+        val liveAccessory = mock(UsbAccessory::class.java)
+        val usbManager = service.getSystemService(UsbManager::class.java)
+        shadowOf(usbManager).setAttachedUsbAccessory(liveAccessory)
+        UsbLinkForegroundService::class.java.getDeclaredField("pendingAccessory").apply {
+            isAccessible = true
+            set(service, staleAccessory)
+        }
+        try {
+            mockConstruction(dev.caraalink.link.CarSession::class.java).use {
+                UsbLinkForegroundService::class.java.getDeclaredMethod(
+                    "beginSession",
+                    UsbAccessory::class.java,
+                ).apply { isAccessible = true }.invoke(service, staleAccessory)
+            }
+            val actualPending = UsbLinkForegroundService::class.java.getDeclaredField("pendingAccessory").apply {
+                isAccessible = true
+            }.get(service)
+            assertEquals(liveAccessory, actualPending)
+        } finally {
+            shadowOf(usbManager).setAttachedUsbAccessory(null)
+            controller.destroy()
+        }
+    }
+
     private fun startSniffer(microphoneGranted: Boolean) =
         Robolectric.buildService(
             UsbLinkForegroundService::class.java,

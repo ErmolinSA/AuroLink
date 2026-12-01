@@ -18,8 +18,8 @@ android {
         applicationId = "dev.aurolink.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = 8
-        versionName = "1.2.1"
+        versionCode = 9
+        versionName = "1.2.2"
         buildConfigField("String", "GIT_SHA", "\"${gitSha()}\"")
     }
 

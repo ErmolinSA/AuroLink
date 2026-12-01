@@ -76,6 +76,35 @@ class UsbAttachRedeliveryTest {
         }
     }
 
+    @Test
+    fun `resume reconnects to an already attached accessory when in error state`() {
+        val accessory = mock(UsbAccessory::class.java)
+        val usbManager = RuntimeEnvironment.getApplication().getSystemService(UsbManager::class.java)
+        shadowOf(usbManager).setAttachedUsbAccessory(accessory)
+        shadowOf(usbManager).grantPermission(accessory)
+        val controller = activityController(Intent(), ConnectionPhase.ERROR).setup()
+        try {
+            assertSessionStart(shadowOf(controller.get()).nextStartedService)
+        } finally {
+            shadowOf(usbManager).setAttachedUsbAccessory(null)
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `resume does not reconnect without permission when permission prompt disabled`() {
+        val accessory = mock(UsbAccessory::class.java)
+        val usbManager = RuntimeEnvironment.getApplication().getSystemService(UsbManager::class.java)
+        shadowOf(usbManager).setAttachedUsbAccessory(accessory)
+        val controller = activityController(Intent(), ConnectionPhase.DISCONNECTED).setup()
+        try {
+            assertNull(shadowOf(controller.get()).nextStartedService)
+        } finally {
+            shadowOf(usbManager).setAttachedUsbAccessory(null)
+            controller.pause().stop().destroy()
+        }
+    }
+
     private fun activityController(
         intent: Intent,
         phase: ConnectionPhase,

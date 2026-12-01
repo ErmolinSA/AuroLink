@@ -1,85 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <androidx.preference.PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <PreferenceCategory android:title="@string/pref_video_category">
-        <ListPreference
-            android:key="car_orientation"
-            android:title="@string/pref_car_orientation_title"
-            android:summary="@string/pref_car_orientation_summary"
-            android:entries="@array/car_orientation_entries"
-            android:entryValues="@array/car_orientation_values"
-            android:defaultValue="auto" />
-        <ListPreference
-            android:key="video_resolution_mode"
-            android:title="@string/pref_resolution_title"
-            android:summary="@string/pref_resolution_summary"
-            android:entries="@array/resolution_mode_entries"
-            android:entryValues="@array/resolution_mode_values"
-            android:defaultValue="auto" />
-        <EditTextPreference
-            android:key="video_resolution_custom_width"
-            android:title="@string/pref_custom_width_title"
-            android:inputType="number" />
-        <EditTextPreference
-            android:key="video_resolution_custom_height"
-            android:title="@string/pref_custom_height_title"
-            android:inputType="number" />
-        <ListPreference
-            android:key="video_frame_rate"
-            android:title="@string/pref_frame_rate_title"
-            android:entries="@array/frame_rate_entries"
-            android:entryValues="@array/frame_rate_values"
-            android:defaultValue="60" />
-        <EditTextPreference
-            android:key="video_bitrate_kbps"
-            android:title="@string/pref_bitrate_title"
-            android:inputType="number"
-            android:defaultValue="6000" />
-        <SwitchPreferenceCompat
-            android:key="video_dpi_auto"
-            android:title="@string/pref_dpi_auto_title"
-            android:summary="@string/pref_dpi_auto_summary"
-            android:defaultValue="true" />
-        <EditTextPreference
-            android:key="video_dpi_manual"
-            android:title="@string/pref_dpi_manual_title"
-            android:summary="@string/pref_dpi_manual_summary"
-            android:inputType="number"
-            android:defaultValue="160" />
-    </PreferenceCategory>
-
     <PreferenceCategory android:title="@string/tile_android_auto">
-        <Preference
-            android:key="car_profiles"
-            android:title="@string/pref_car_profiles_title"
-            android:summary="@string/pref_car_profiles_summary" />
-        <SwitchPreferenceCompat
-            android:key="aa_auto_launch"
-            android:title="@string/pref_aa_auto_launch_title"
-            android:summary="@string/pref_aa_auto_launch_summary"
-            android:defaultValue="true" />
-        <SwitchPreferenceCompat
-            android:key="aa_transparent_mode"
-            android:title="@string/pref_aa_transparent_mode_title"
-            android:summary="@string/pref_aa_transparent_mode_summary"
-            android:defaultValue="true" />
-        <SwitchPreferenceCompat
-            android:key="aa_direct_h264"
-            android:title="@string/pref_aa_direct_h264_title"
-            android:summary="@string/pref_aa_direct_h264_summary"
-            android:defaultValue="true" />
-        <SwitchPreferenceCompat
-            android:key="video_downscale_720p"
-            android:title="@string/pref_force_720p_title"
-            android:summary="@string/pref_force_720p_summary"
-            android:defaultValue="false" />
-        <ListPreference
-            android:key="aa_fill_mode"
-            android:title="@string/pref_fill_mode_title"
-            android:summary="@string/pref_fill_mode_summary"
-            android:entries="@array/aa_fill_mode_entries"
-            android:entryValues="@array/aa_fill_mode_values"
-            android:defaultValue="fit" />
         <ListPreference
             android:key="aa_audio_route"
             android:title="@string/pref_audio_route_title"
@@ -87,51 +9,13 @@
             android:entries="@array/aa_audio_route_entries"
             android:entryValues="@array/aa_audio_route_values"
             android:defaultValue="bt_preferred" />
-        <SwitchPreferenceCompat
-            android:key="aa_auto_crop"
-            android:title="@string/pref_auto_crop_title"
-            android:summary="@string/pref_auto_crop_summary"
-            android:defaultValue="true" />
-    </PreferenceCategory>
-
-    <PreferenceCategory android:title="@string/pref_appearance_category">
-        <ListPreference
-            android:key="car_body_color"
-            android:title="@string/pref_car_body_color_title"
-            android:summary="@string/pref_car_body_color_summary"
-            android:entries="@array/car_body_color_entries"
-            android:entryValues="@array/car_body_color_values"
-            android:defaultValue="graphite" />
         <Preference
-            android:key="car_background"
-            android:title="@string/pref_background_title"
-            android:summary="@string/pref_background_summary" />
-        <Preference
-            android:key="car_background_reset"
-            android:title="@string/pref_background_reset_title" />
-    </PreferenceCategory>
-
-    <PreferenceCategory android:title="@string/pref_connection_category">
-        <SwitchPreferenceCompat
-            android:key="auto_start_head_unit_server"
-            android:title="@string/pref_auto_start_server_title"
-            android:summary="@string/pref_auto_start_server_summary"
-            android:defaultValue="true" />
-        <SwitchPreferenceCompat
-            android:key="auto_reconnect_usb"
-            android:title="@string/pref_auto_reconnect_title"
-            android:summary="@string/pref_auto_reconnect_summary"
-            android:defaultValue="true" />
+            android:key="accessibility_service_shortcut"
+            android:title="@string/pref_accessibility_title"
+            android:summary="@string/pref_accessibility_summary" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="@string/pref_updates_category">
-        <ListPreference
-            android:key="update_channel"
-            android:title="@string/pref_update_channel_title"
-            android:summary="@string/pref_update_channel_summary"
-            android:entries="@array/update_channel_entries"
-            android:entryValues="@array/update_channel_values"
-            android:defaultValue="stable" />
         <SwitchPreferenceCompat
             android:key="update_auto_check"
             android:title="@string/pref_update_auto_check_title"
@@ -147,29 +31,6 @@
             android:key="debug_mode"
             android:title="@string/pref_debug_mode_title"
             android:summary="@string/pref_debug_mode_summary" />
-        <SwitchPreferenceCompat
-            android:key="debug_verbose_logging"
-            android:title="@string/pref_protocol_sniffer_title"
-            android:summary="@string/pref_protocol_sniffer_summary"
-            android:defaultValue="false" />
-        <SwitchPreferenceCompat
-            android:key="debug_overlay"
-            android:title="@string/pref_debug_overlay_title"
-            android:summary="@string/pref_debug_overlay_summary"
-            android:defaultValue="false" />
-        <SwitchPreferenceCompat
-            android:key="auto_save_crash_log"
-            android:title="@string/pref_auto_save_crash_title"
-            android:summary="@string/pref_auto_save_crash_summary"
-            android:defaultValue="true" />
-        <Preference
-            android:key="accessibility_service_shortcut"
-            android:title="@string/pref_accessibility_title"
-            android:summary="@string/pref_accessibility_summary" />
-        <Preference
-            android:key="connection_diagnostics"
-            android:title="@string/pref_connection_diagnostics_title"
-            android:summary="@string/pref_connection_diagnostics_summary" />
         <Preference
             android:key="developer_tools"
             android:title="@string/pref_developer_tools_title"

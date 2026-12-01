@@ -18,7 +18,8 @@
     <string name="back_button">Назад</string>
 
     <string name="main_status">Статус: %1$s</string>
-    <string name="main_car_model">Jetour Dashing</string>
+    <string name="main_car_model">CarbitLink</string>
+    <string name="main_brand_subtitle">Android Auto · CarbitLink</string>
     <string name="main_state_active">Android Auto активен</string>
     <string name="main_state_waiting">Ожидание USB</string>
     <string name="main_state_attached">USB подключён</string>
@@ -31,10 +32,11 @@
     <string name="main_badge_safe">Безопасный режим</string>
     <string name="main_badge_guard">Защита экрана</string>
     <string name="main_readiness_title">Готовность</string>
-    <string name="main_ready_server">Служба Android Auto</string>
+    <string name="main_ready_server">Сервер Android Auto</string>
     <string name="main_ready_bluetooth">Bluetooth автомобиля</string>
-    <string name="main_ready_permissions">Фоновая работа и права</string>
+    <string name="main_ready_permissions">Работа в фоне</string>
     <string name="main_ready_ok">Готово</string>
+    <string name="main_ready_active">Активно</string>
     <string name="main_ready_connected">Подключён</string>
     <string name="main_ready_start_action">Запустить →</string>
     <string name="main_ready_connect_action">Подключить →</string>
@@ -49,7 +51,8 @@
     <string name="car_color_blue">Тёмно-синий</string>
     <string name="car_color_red">Красный</string>
     <string name="pref_car_body_color_title">Цвет автомобиля на главном экране</string>
-    <string name="pref_car_body_color_summary">Выберите цвет кузова вашего Jetour Dashing</string>
+    <string name="pref_car_body_color_summary">Выберите цвет кузова автомобиля</string>
+    <string name="settings_auto_subtitle">Видео, разрешение и масштаб подбираются автоматически</string>
     <string name="pref_connection_diagnostics_title">Диагностика подключения</string>
     <string name="pref_connection_diagnostics_summary">Состояние USB, объём трафика и попытки переподключения</string>
     <string name="main_start_head_unit_server">Запустить Android Auto</string>
@@ -186,7 +189,7 @@
     <string name="settings_background_custom">Выбрана своя фотография</string>
     <string name="settings_save_current_as">Сохранить текущие настройки как</string>
     <string name="settings_add_profile">+ Сохранить текущие настройки как…</string>
-    <string name="settings_profile_hint">Например, Jetour Dashing</string>
+    <string name="settings_profile_hint">Например, Мой автомобиль</string>
     <string name="settings_profile_saved">Профиль «%1$s» сохранён</string>
     <string name="settings_profile_loaded">Профиль «%1$s» загружен; активный сеанс Android Auto будет переподключён</string>
     <string name="settings_profile_deleted">Профиль «%1$s» удалён</string>

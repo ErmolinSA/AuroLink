@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.caraalink.protocol"
+    namespace = "dev.aurolink.protocol"
     compileSdk = 34
 
     defaultConfig {

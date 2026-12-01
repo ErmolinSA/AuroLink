@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.CarAALink" parent="Theme.MaterialComponents.NoActionBar">
-        <item name="colorPrimary">@color/caraalink_primary</item>
-        <item name="colorPrimaryDark">@color/caraalink_background</item>
-        <item name="colorAccent">@color/caraalink_primary</item>
-        <item name="android:windowBackground">@color/caraalink_background</item>
-        <item name="android:statusBarColor">@color/caraalink_background</item>
-        <item name="android:navigationBarColor">@color/caraalink_background</item>
-        <item name="android:textColorPrimary">@color/caraalink_text_primary</item>
-        <item name="android:textColorSecondary">@color/caraalink_text_secondary</item>
+    <style name="Theme.AuroLink" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="colorPrimary">@color/aurolink_primary</item>
+        <item name="colorPrimaryDark">@color/aurolink_background</item>
+        <item name="colorAccent">@color/aurolink_primary</item>
+        <item name="android:windowBackground">@color/aurolink_background</item>
+        <item name="android:statusBarColor">@color/aurolink_background</item>
+        <item name="android:navigationBarColor">@color/aurolink_background</item>
+        <item name="android:textColorPrimary">@color/aurolink_text_primary</item>
+        <item name="android:textColorSecondary">@color/aurolink_text_secondary</item>
     </style>
 </resources>

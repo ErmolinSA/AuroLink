@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">AuroLink</string>
-    <string name="accessibility_service_description">Lets CarAALink one-click start Android Auto\'s "head unit server" developer mode instead of you doing it by hand (Settings → tap Version 10x → ⋮ → Start head unit server).</string>
+    <string name="accessibility_service_description">Lets AuroLink one-click start Android Auto\'s "head unit server" developer mode instead of you doing it by hand (Settings → tap Version 10x → ⋮ → Start head unit server).</string>
     <string name="tile_android_auto">Android Auto</string>
     <string name="tile_phone_screen">Phone screen</string>
     <string name="tile_settings">Settings</string>
@@ -18,7 +18,8 @@
     <string name="back_button">Back</string>
 
     <string name="main_status">Status: %1$s</string>
-    <string name="main_car_model">Jetour Dashing</string>
+    <string name="main_car_model">CarbitLink</string>
+    <string name="main_brand_subtitle">Android Auto · CarbitLink</string>
     <string name="main_state_active">Android Auto active</string>
     <string name="main_state_waiting">Waiting for USB</string>
     <string name="main_state_attached">USB connected</string>
@@ -33,8 +34,9 @@
     <string name="main_readiness_title">Readiness</string>
     <string name="main_ready_server">Android Auto server</string>
     <string name="main_ready_bluetooth">Car Bluetooth</string>
-    <string name="main_ready_permissions">Background &amp; permissions</string>
+    <string name="main_ready_permissions">Background access</string>
     <string name="main_ready_ok">Ready</string>
+    <string name="main_ready_active">Active</string>
     <string name="main_ready_connected">Connected</string>
     <string name="main_ready_start_action">Start →</string>
     <string name="main_ready_connect_action">Connect →</string>
@@ -49,7 +51,8 @@
     <string name="car_color_blue">Midnight blue</string>
     <string name="car_color_red">Crimson red</string>
     <string name="pref_car_body_color_title">Car color on home screen</string>
-    <string name="pref_car_body_color_summary">Choose the body color of your Jetour Dashing</string>
+    <string name="pref_car_body_color_summary">Choose the body color of your car</string>
+    <string name="settings_auto_subtitle">Video, resolution &amp; scaling are configured automatically</string>
     <string name="pref_connection_diagnostics_title">Connection diagnostics</string>
     <string name="pref_connection_diagnostics_summary">Live USB phase, byte counters, and reconnect attempts</string>
     <string name="main_start_head_unit_server">Start head unit server</string>
@@ -119,7 +122,7 @@
     <string name="pref_car_profiles_title">Car profiles</string>
     <string name="pref_car_profiles_summary">Save/load video and AA settings per car (screen shape, resolution, fill mode, etc.)</string>
     <string name="pref_aa_auto_launch_title">Jump straight to Android Auto</string>
-    <string name="pref_aa_auto_launch_summary">Skip the CarAALink home screen and start the AA session as soon as the head unit server is up</string>
+    <string name="pref_aa_auto_launch_summary">Skip the AuroLink home screen and start the AA session as soon as the head unit server is up</string>
     <string name="pref_aa_transparent_mode_title">Transparent native AA mode</string>
     <string name="pref_aa_transparent_mode_summary">Hide the floating ⌂ overlay button inside Android Auto. Exit via AA\'s Exit icon or hold the top-left corner for 2 seconds.</string>
     <string name="pref_aa_direct_h264_title">Direct H.264 passthrough</string>
@@ -160,8 +163,8 @@
     <string name="pref_auto_save_crash_summary">On a crash, save the current log straight to Downloads automatically -- no need to dig through Developer tools afterward</string>
     <string name="pref_accessibility_title">Accessibility service</string>
     <string name="pref_accessibility_summary">Required for one-click head-unit-server start — tap to open system settings</string>
-    <string name="pref_developer_tools_title">Developer tools</string>
-    <string name="pref_developer_tools_summary">Log export, Car Preview</string>
+    <string name="pref_developer_tools_title">Logs &amp; diagnostics</string>
+    <string name="pref_developer_tools_summary">Send debug report to Telegram, MAX, or save to file</string>
 
     <string name="array_resolution_auto">Match head unit (auto)</string>
     <string name="array_resolution_custom">Custom</string>
@@ -214,7 +217,7 @@
     <string name="logs_report_caption">AuroLink debug report (%1$s)</string>
     <string name="logs_save">Save report to Downloads</string>
     <string name="logs_clear">Clear logs</string>
-    <string name="logs_preview_description">Car Preview: shows CarAALink\'s own car home screen on this phone, same as the car sees it -- tap its Android Auto tile to start (or attach to) a real AA session with decoded video and touch, for testing without the car.</string>
+    <string name="logs_preview_description">Car Preview: shows AuroLink\'s own car home screen on this phone, same as the car sees it -- tap its Android Auto tile to start (or attach to) a real AA session with decoded video and touch, for testing without the car.</string>
     <string name="logs_preview">Car Preview</string>
     <string name="logs_none">No logs yet</string>
     <string name="logs_sharing">Sharing %1$s</string>
@@ -258,9 +261,9 @@
     <string name="update_no_apk">No APK attached to this release -- opening its GitHub page instead.</string>
     <string name="update_download">Download</string>
     <string name="update_later">Later</string>
-    <string name="update_downloading">Downloading CarAALink update</string>
+    <string name="update_downloading">Downloading AuroLink update</string>
     <string name="update_download_failed">Update download failed</string>
-    <string name="update_allow_unknown_sources">Allow installing apps from CarAALink, then tap Download again</string>
+    <string name="update_allow_unknown_sources">Allow installing apps from AuroLink, then tap Download again</string>
     <string name="update_channel_name">App updates</string>
     <string name="update_tap_to_download">Tap to download and install</string>
     <string name="update_tap_to_install">Update downloaded — tap to install</string>

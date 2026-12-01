@@ -11,15 +11,15 @@ fun gitSha(): String = runCatching {
 }.getOrDefault("unknown")
 
 android {
-    namespace = "dev.caraalink"
+    namespace = "dev.aurolink.app"
     compileSdk = 34
 
     defaultConfig {
         applicationId = "dev.aurolink.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.2.2"
+        versionCode = 10
+        versionName = "1.3.0"
         buildConfigField("String", "GIT_SHA", "\"${gitSha()}\"")
     }
 

@@ -71,6 +71,7 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastUsbStartAttemptMs = 0L
     private var usbPermissionReceiverRegistered = false
+    private var autoRequestedPermissionKey: String? = null
 
     private var connectionHubView: ConnectionHubView? = null
     private var statusTitleView: TextView? = null
@@ -152,8 +153,16 @@ class MainActivity : Activity() {
         updateDebugButtonState()
         updateConnectionUi(ConnectionStateHolder.snapshot)
         refreshReadiness()
-        if (AppSettings.autoReconnectUsb(this)) {
-            maybeConnectAttachedAccessory(requestPermissionIfNeeded = false)
+        val attached = attachedAccessory()
+        if (attached == null) {
+            autoRequestedPermissionKey = null
+        } else if (AppSettings.autoReconnectUsb(this)) {
+            val key = "${attached.manufacturer}|${attached.model}|${attached.version}|${attached.serial}"
+            val requestOnce = autoRequestedPermissionKey != key
+            if (requestOnce) {
+                autoRequestedPermissionKey = key
+            }
+            maybeConnectAttachedAccessory(requestPermissionIfNeeded = requestOnce)
         }
     }
 

@@ -457,6 +457,30 @@ class AaSessionProbe(
         sendTouch(listOf(Triple(x, y, pointerId)), 0, action)
     }
 
+    @Volatile private var lastIdrNudgeAtMs = 0L
+
+    /**
+     * Nudges Android Auto to emit a fresh H.264 IDR keyframe without tearing down the session
+     * by sending an unsolicited VIDEO_FOCUS_NOTIFICATION on CHANNEL_MEDIA_SINK_VIDEO.
+     */
+    fun requestKeyFrame() {
+        val channel = activeChannel ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastIdrNudgeAtMs < 1_500L) return
+        lastIdrNudgeAtMs = now
+        val mode = videoFocusMode.coerceAtLeast(1)
+        executeSafe(touchExecutor) {
+            val focus = AaProtobuf.Writer().int(1, mode).bool(2, true).build()
+            runCatching {
+                channel.sendChannelSpecific(
+                    AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO,
+                    AaFraming.MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION,
+                    focus,
+                )
+            }.onFailure { Log.w(TAG, "requestKeyFrame failed", it) }
+        }
+    }
+
     /** Sends one hardware key press (down + up) on INPUT_SOURCE. */
     fun sendKeyEvent(keyCode: Int) {
         val channel = activeChannel ?: return

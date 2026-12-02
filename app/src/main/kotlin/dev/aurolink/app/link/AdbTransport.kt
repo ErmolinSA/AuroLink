@@ -208,6 +208,7 @@ class AdbTransport(
 
     /** Returns false if every attempt failed -- caller must not enter [readLoop] on that fd. */
     private fun sendZeroKick(): Boolean {
+        var consecutiveEnodev = 0
         repeat(50) { attempt ->
             try {
                 synchronized(writeLock) { conn.output.write(ByteArray(24)); conn.output.flush() }
@@ -215,6 +216,14 @@ class AdbTransport(
                 return true
             } catch (e: IOException) {
                 logger.log("zero kick attempt ${attempt + 1} failed: ${e.message}")
+                if (e.message?.contains("ENODEV", ignoreCase = true) == true) {
+                    if (++consecutiveEnodev >= 3) {
+                        logger.log("zero kick aborted early after $consecutiveEnodev ENODEV errors")
+                        return false
+                    }
+                } else {
+                    consecutiveEnodev = 0
+                }
                 try {
                     Thread.sleep(20)
                 } catch (_: InterruptedException) {

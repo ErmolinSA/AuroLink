@@ -339,8 +339,14 @@ class CarSession(
 
     private val passthroughIdrTimeoutRunnable = Runnable {
         if (released || videoSourceMode != VideoSourceMode.AA_PASSTHROUGH) return@Runnable
-        val stillWaiting = synchronized(frameLock) { waitingForKey || discardingUntilKeyframe }
-        if (!stillWaiting) return@Runnable
+        val shouldFallback = synchronized(frameLock) {
+            val pull = (config?.wantFps ?: 0) <= 0
+            // Reopen/config loss (waitingForKey) must still recover even before pull requests arrive;
+            // overflow-only recovery (discardingUntilKeyframe) only downgrades when the head unit
+            // is actively requesting frames (pendingRequests > 0) and no IDR arrived in time.
+            waitingForKey || (discardingUntilKeyframe && (!pull || pendingRequests > 0))
+        }
+        if (!shouldFallback) return@Runnable
         logger.log("AA passthrough Rule B timeout (${PASSTHROUGH_IDR_TIMEOUT_MS}ms without natural IDR) -> blacklisting passthrough for session & switching to ENCODER")
         passthroughBlacklistedForSession = true
         switchToEncoderMode(keepProbe = true, showHome = false)
@@ -983,6 +989,7 @@ class CarSession(
         } else if (replayColdStart) {
             probe?.replayCachedRawVideoTo(::onAaPassthroughFrame)
         } else if (armRuleB) {
+            probe?.requestKeyFrame()
             aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
             aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
         }
@@ -996,6 +1003,7 @@ class CarSession(
     override fun onFrameRequested(stream: MirrorStream) {
         val logCount: Long
         val queuedNow: Int
+        var nudgePassthroughIdr = false
         synchronized(frameLock) {
             frameRequests++
             logCount = frameRequests
@@ -1011,17 +1019,25 @@ class CarSession(
                     }
                 }
                 pendingRequests++
+                if (videoSourceMode == VideoSourceMode.AA_PASSTHROUGH && (waitingForKey || discardingUntilKeyframe)) {
+                    nudgePassthroughIdr = true
+                }
                 return@synchronized
             }
             if (!sendFrameLocked(stream, next)) {
                 if (videoSourceMode == VideoSourceMode.AA_PASSTHROUGH) {
-                    aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
-                    aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
+                    nudgePassthroughIdr = true
                 } else {
                     encoder?.requestKeyFrame()
                 }
             }
             Unit
+        }
+        if (nudgePassthroughIdr) {
+            activeAaProbe()?.requestKeyFrame()
+            if (!aaWatchdog.hasCallbacks(passthroughIdrTimeoutRunnable)) {
+                aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
+            }
         }
         if (logCount <= 3 || logCount % 100 == 0L) logger.log("frame request #$logCount (queued=$queuedNow)")
     }
@@ -1140,6 +1156,7 @@ class CarSession(
         val pull = (config?.wantFps ?: 0) <= 0
         var armRuleB = false
         var cancelRuleB = false
+        var requestPassthroughIdr = false
         synchronized(frameLock) {
             if (videoSourceMode != expectedMode) return
             framesEncoded++
@@ -1194,7 +1211,10 @@ class CarSession(
                             PerfStats.mirrorFramesDropped += pullQueue.size + 1
                             pullQueue.clear()
                             discardingUntilKeyframe = true
-                            if (!isPassthrough) encoder?.requestKeyFrame() else armRuleB = true
+                            // Do NOT arm Rule B here while pendingRequests == 0 (head unit may simply be
+                            // paused on a climate bar / camera overlay). Nudge AA for a fresh IDR now;
+                            // Rule B will arm only when the head unit actually resumes requesting frames.
+                            if (!isPassthrough) encoder?.requestKeyFrame() else requestPassthroughIdr = true
                         } else {
                             PerfStats.mirrorFramesDropped += pullQueue.size
                             pullQueue.clear()
@@ -1233,6 +1253,9 @@ class CarSession(
                 }
             }
         }
+        if (requestPassthroughIdr || armRuleB) {
+            activeAaProbe()?.requestKeyFrame()
+        }
         if (cancelRuleB) {
             aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
         } else if (armRuleB) {
@@ -1244,7 +1267,7 @@ class CarSession(
     companion object {
         private const val TAG = "CarSession"
         private const val DEFAULT_BITRATE = 3_000_000
-        private const val MAX_PULL_QUEUE = 30
+        private const val MAX_PULL_QUEUE = 60
         private const val ENCODER_STALL_MS = 500L
         private const val MAX_PUSH_BACKLOG = 2 * 1024 * 1024
         private const val AA_WATCHDOG_CHECK_MS = 5_000L

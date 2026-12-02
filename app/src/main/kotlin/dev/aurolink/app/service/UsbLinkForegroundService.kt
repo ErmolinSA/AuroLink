@@ -89,6 +89,11 @@ class UsbLinkForegroundService : Service() {
             Log.i(TAG, "USB_ACCESSORY_DETACHED -- stopping in 30s unless reattached")
             detachStopRunnable?.let { handler.removeCallbacks(it) }
             val runnable = Runnable {
+                detachStopRunnable = null
+                if (transportReconnectRunnable != null) {
+                    Log.i(TAG, "detachStopRunnable: transport reconnect still active, deferring stop")
+                    return@Runnable
+                }
                 Log.i(TAG, "detachStopRunnable: still unplugged after 30s, stopping")
                 stopping = true
                 stopSelfCleanly(resetToDisconnected = true)

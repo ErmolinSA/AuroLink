@@ -231,6 +231,35 @@ class UsbLinkForegroundServiceTest {
         }
     }
 
+    @Test
+    fun `detach grace timer defers stop while transport reconnect is active`() {
+        val controller = Robolectric.buildService(UsbLinkForegroundService::class.java).create()
+        val service = controller.get()
+        UsbLinkForegroundService::class.java.getDeclaredField("pendingAccessory").apply {
+            isAccessible = true
+            set(service, mock(UsbAccessory::class.java))
+        }
+        try {
+            UsbLinkForegroundService::class.java.getDeclaredMethod("scheduleTransportReconnect")
+                .apply { isAccessible = true }
+                .invoke(service)
+            val detachReceiver = UsbLinkForegroundService::class.java.getDeclaredField("detachReceiver")
+                .apply { isAccessible = true }
+                .get(service) as android.content.BroadcastReceiver
+            detachReceiver.onReceive(service, Intent(UsbManager.ACTION_USB_ACCESSORY_DETACHED))
+
+            // Run detach runnable directly while transportReconnectRunnable is still non-null
+            val detachRunnable = UsbLinkForegroundService::class.java.getDeclaredField("detachStopRunnable")
+                .apply { isAccessible = true }
+                .get(service) as Runnable
+            detachRunnable.run()
+
+            assertEquals(ConnectionPhase.RECONNECTING, ConnectionStateHolder.snapshot.phase)
+        } finally {
+            controller.destroy()
+        }
+    }
+
     private fun startSniffer(microphoneGranted: Boolean) =
         Robolectric.buildService(
             UsbLinkForegroundService::class.java,

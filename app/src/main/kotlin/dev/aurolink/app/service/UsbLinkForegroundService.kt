@@ -90,10 +90,6 @@ class UsbLinkForegroundService : Service() {
             detachStopRunnable?.let { handler.removeCallbacks(it) }
             val runnable = Runnable {
                 detachStopRunnable = null
-                if (transportReconnectRunnable != null) {
-                    Log.i(TAG, "detachStopRunnable: transport reconnect still active, deferring stop")
-                    return@Runnable
-                }
                 Log.i(TAG, "detachStopRunnable: still unplugged after 30s, stopping")
                 stopping = true
                 stopSelfCleanly(resetToDisconnected = true)
@@ -205,15 +201,22 @@ class UsbLinkForegroundService : Service() {
         p.start(accessory)
     }
 
-    private fun resolveLiveAccessory(fallback: UsbAccessory): UsbAccessory {
-        val live = runCatching {
-            getSystemService(UsbManager::class.java)?.accessoryList?.firstOrNull()
-        }.getOrNull()
-        return live ?: fallback
-    }
-
     private fun beginSession(accessory: UsbAccessory) {
-        val targetAccessory = resolveLiveAccessory(accessory)
+        val usbManager = runCatching { getSystemService(UsbManager::class.java) }.getOrNull()
+        val liveAccessory = runCatching { usbManager?.accessoryList?.firstOrNull() }.getOrNull()
+        // If an accessory is physically attached right now but Android revoked one-time USB permission
+        // (user chose "Just once" instead of "Always"), background retries will only fail with
+        // SecurityException for 60s and block MainActivity from reconnecting. Stop cleanly right away
+        // so the user can accept Android's USB prompt or tap "Connect USB".
+        if (liveAccessory != null && usbManager?.hasPermission(liveAccessory) == false) {
+            Log.w(
+                TAG,
+                "beginSession: no USB permission for attached ${liveAccessory.manufacturer}/${liveAccessory.model} -- stopping reconnect cleanly",
+            )
+            stopSelfCleanly(resetToDisconnected = true)
+            return
+        }
+        val targetAccessory = liveAccessory ?: accessory
         pendingAccessory = targetAccessory
         Log.i(TAG, "beginSession: ${targetAccessory.manufacturer}/${targetAccessory.model}")
         sniffer?.stop()

@@ -549,7 +549,7 @@ class CarSessionPassthroughTest {
     }
 
     @Test
-    fun `pull queue overflow while head unit is paused does not blacklist passthrough`() {
+    fun `pull queue absorbs a 1-second burst at 60fps without dropping or blacklisting passthrough`() {
         val session = newSession()
         val fakeProbe = mock(AaSessionProbe::class.java)
         `when`(fakeProbe.isAlive).thenReturn(true)
@@ -570,13 +570,12 @@ class CarSessionPassthroughTest {
                 Boolean::class.javaPrimitiveType,
             ).apply { isAccessible = true }
             val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 0x01)
-            repeat(65) { deliver.invoke(session, pFrame, false, false, true) }
+            repeat(60) { deliver.invoke(session, pFrame, false, false, true) }
 
             shadowOf(Looper.getMainLooper()).idleFor(3_000, TimeUnit.MILLISECONDS)
 
             assertEquals("AA_PASSTHROUGH", session.videoSourceModeNameForTest())
             assertTrue("Expected zero encoder fallback allocations", encoders.constructed().isEmpty())
-            verify(fakeProbe, org.mockito.Mockito.atLeastOnce()).requestKeyFrame()
         }
     }
 

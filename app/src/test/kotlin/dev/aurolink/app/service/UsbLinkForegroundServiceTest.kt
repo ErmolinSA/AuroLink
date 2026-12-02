@@ -210,6 +210,7 @@ class UsbLinkForegroundServiceTest {
         val liveAccessory = mock(UsbAccessory::class.java)
         val usbManager = service.getSystemService(UsbManager::class.java)
         shadowOf(usbManager).setAttachedUsbAccessory(liveAccessory)
+        shadowOf(usbManager).grantPermission(liveAccessory)
         UsbLinkForegroundService::class.java.getDeclaredField("pendingAccessory").apply {
             isAccessible = true
             set(service, staleAccessory)
@@ -232,30 +233,30 @@ class UsbLinkForegroundServiceTest {
     }
 
     @Test
-    fun `detach grace timer defers stop while transport reconnect is active`() {
+    fun `beginSession stops cleanly to disconnected when attached accessory lacks USB permission`() {
         val controller = Robolectric.buildService(UsbLinkForegroundService::class.java).create()
         val service = controller.get()
+        val attached = mock(UsbAccessory::class.java)
+        val usbManager = service.getSystemService(UsbManager::class.java)
+        shadowOf(usbManager).setAttachedUsbAccessory(attached)
+        ConnectionStateHolder.update {
+            it.copy(phase = ConnectionPhase.RECONNECTING, reconnectAttempts = 2, lastError = "read failed: EIO")
+        }
         UsbLinkForegroundService::class.java.getDeclaredField("pendingAccessory").apply {
             isAccessible = true
-            set(service, mock(UsbAccessory::class.java))
+            set(service, attached)
         }
         try {
-            UsbLinkForegroundService::class.java.getDeclaredMethod("scheduleTransportReconnect")
-                .apply { isAccessible = true }
-                .invoke(service)
-            val detachReceiver = UsbLinkForegroundService::class.java.getDeclaredField("detachReceiver")
-                .apply { isAccessible = true }
-                .get(service) as android.content.BroadcastReceiver
-            detachReceiver.onReceive(service, Intent(UsbManager.ACTION_USB_ACCESSORY_DETACHED))
+            UsbLinkForegroundService::class.java.getDeclaredMethod(
+                "beginSession",
+                UsbAccessory::class.java,
+            ).apply { isAccessible = true }.invoke(service, attached)
 
-            // Run detach runnable directly while transportReconnectRunnable is still non-null
-            val detachRunnable = UsbLinkForegroundService::class.java.getDeclaredField("detachStopRunnable")
-                .apply { isAccessible = true }
-                .get(service) as Runnable
-            detachRunnable.run()
-
-            assertEquals(ConnectionPhase.RECONNECTING, ConnectionStateHolder.snapshot.phase)
+            assertEquals(ConnectionPhase.DISCONNECTED, ConnectionStateHolder.snapshot.phase)
+            assertEquals(null, ConnectionStateHolder.snapshot.lastError)
+            assertEquals(0, ConnectionStateHolder.snapshot.reconnectAttempts)
         } finally {
+            shadowOf(usbManager).setAttachedUsbAccessory(null)
             controller.destroy()
         }
     }

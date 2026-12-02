@@ -92,8 +92,9 @@ class UsbAttachRedeliveryTest {
     }
 
     @Test
-    fun `resume does not reconnect without permission when permission prompt disabled`() {
+    fun `resume does not reconnect or crash when attached accessory lacks permission and getSerial throws`() {
         val accessory = mock(UsbAccessory::class.java)
+        org.mockito.Mockito.`when`(accessory.serial).thenThrow(SecurityException("User has not given permission"))
         val usbManager = RuntimeEnvironment.getApplication().getSystemService(UsbManager::class.java)
         shadowOf(usbManager).setAttachedUsbAccessory(accessory)
         val controller = activityController(Intent(), ConnectionPhase.DISCONNECTED).setup()

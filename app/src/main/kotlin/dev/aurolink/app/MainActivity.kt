@@ -71,7 +71,6 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastUsbStartAttemptMs = 0L
     private var usbPermissionReceiverRegistered = false
-    private var autoRequestedPermissionKey: String? = null
 
     private var connectionHubView: ConnectionHubView? = null
     private var statusTitleView: TextView? = null
@@ -91,9 +90,11 @@ class MainActivity : Activity() {
     private val usbPermissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != usbPermissionAction()) return
-            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
             val accessory = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
                 ?: attachedAccessory()
+            val usbManager = getSystemService(UsbManager::class.java)
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) ||
+                (accessory != null && usbManager?.hasPermission(accessory) == true)
             Log.i(TAG, "usbPermissionReceiver: granted=$granted accessory=${accessory?.manufacturer}/${accessory?.model}")
             if (granted && accessory != null) {
                 startUsbSession(accessory)
@@ -153,16 +154,8 @@ class MainActivity : Activity() {
         updateDebugButtonState()
         updateConnectionUi(ConnectionStateHolder.snapshot)
         refreshReadiness()
-        val attached = attachedAccessory()
-        if (attached == null) {
-            autoRequestedPermissionKey = null
-        } else if (AppSettings.autoReconnectUsb(this)) {
-            val key = "${attached.manufacturer}|${attached.model}|${attached.version}|${attached.serial}"
-            val requestOnce = autoRequestedPermissionKey != key
-            if (requestOnce) {
-                autoRequestedPermissionKey = key
-            }
-            maybeConnectAttachedAccessory(requestPermissionIfNeeded = requestOnce)
+        if (AppSettings.autoReconnectUsb(this)) {
+            maybeConnectAttachedAccessory(requestPermissionIfNeeded = false)
         }
     }
 
@@ -186,7 +179,8 @@ class MainActivity : Activity() {
         val serviceIntent = Intent(this, UsbLinkForegroundService::class.java)
             .setAction(UsbLinkForegroundService.ACTION_START_SESSION)
             .putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
-        startForegroundService(serviceIntent)
+        runCatching { startForegroundService(serviceIntent) }
+            .onFailure { Log.w(TAG, "startUsbSession: failed to start foreground service", it) }
     }
 
     internal fun maybeConnectAttachedAccessory(

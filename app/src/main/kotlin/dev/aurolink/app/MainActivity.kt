@@ -2,12 +2,14 @@ package dev.aurolink.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -35,6 +37,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.IntentCompat
 import com.google.android.material.button.MaterialButton
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.aurolink.app.aa.AaSessionProbe
 import dev.aurolink.app.aa.AaTlsReceiver
 import dev.aurolink.app.aa.AaVersionProbe
@@ -42,12 +47,16 @@ import dev.aurolink.app.accessibility.HeadUnitServerLauncher
 import dev.aurolink.app.connection.ConnectionPhase
 import dev.aurolink.app.connection.ConnectionSnapshot
 import dev.aurolink.app.connection.ConnectionStateHolder
+import dev.aurolink.app.connection.TransportMode
+import dev.aurolink.app.diagnostics.DiagnosticLogger
 import dev.aurolink.app.link.CarSession
 import dev.aurolink.app.onboarding.OnboardingActivity
 import dev.aurolink.app.service.UsbLinkForegroundService
 import dev.aurolink.app.settings.AppSettings
 import dev.aurolink.app.settings.SettingsActivity
 import dev.aurolink.app.ui.ConnectionHubView
+import dev.aurolink.app.wifi.CarbitQrParser
+import dev.aurolink.app.wifi.WifiPermissions
 
 /**
  * Entry point for USB attach intents and the universal OLED companion UI.
@@ -66,11 +75,38 @@ class MainActivity : Activity() {
         private const val PREF_ONBOARDING_SHOWN = "onboarding_shown"
         private const val ACTION_USB_PERMISSION_SUFFIX = ".USB_PERMISSION"
         private const val USB_RECONNECT_COOLDOWN_MS = 3_000L
+        private const val USB_POLL_INTERVAL_MS = 2_000L
+        private const val REQ_WIFI_PERMISSION = 4201
     }
 
+    private enum class PendingWifiAction { SCAN_QR, RECONNECT_SAVED }
+
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val usbLogger by lazy { DiagnosticLogger(this, "usb-ui") }
     private var lastUsbStartAttemptMs = 0L
     private var usbPermissionReceiverRegistered = false
+    private var lastObservedUsbSignature: String? = null
+    private var awaitingUsbPermissionResult = false
+    private var pendingWifiAction: PendingWifiAction? = null
+    private var isActivityResumed = false
+
+    private val usbPollRunnable = object : Runnable {
+        override fun run() {
+            if (!isActivityResumed || isDestroyed || isFinishing) return
+            val phase = ConnectionStateHolder.snapshot.phase
+            if (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.ERROR) {
+                observeUsbState("poll")
+            }
+            mainHandler.postDelayed(this, USB_POLL_INTERVAL_MS)
+        }
+    }
+
+    private val postPermissionRetryRunnable = Runnable {
+        if (!isDestroyed && !isFinishing && AppSettings.autoReconnectUsb(this)) {
+            observeUsbState("post-perm")
+            maybeConnectAttachedAccessory(requestPermissionIfNeeded = false, respectCooldown = false)
+        }
+    }
 
     private var connectionHubView: ConnectionHubView? = null
     private var statusTitleView: TextView? = null
@@ -96,8 +132,13 @@ class MainActivity : Activity() {
             val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) ||
                 (accessory != null && usbManager?.hasPermission(accessory) == true)
             Log.i(TAG, "usbPermissionReceiver: granted=$granted accessory=${accessory?.manufacturer}/${accessory?.model}")
+            usbLogger.log("usbPermissionReceiver: granted=$granted accessory=${accessory?.manufacturer}/${accessory?.model}")
+            awaitingUsbPermissionResult = false
+            mainHandler.removeCallbacks(postPermissionRetryRunnable)
             if (granted && accessory != null) {
                 startUsbSession(accessory)
+            } else {
+                updateConnectionUi(ConnectionStateHolder.snapshot)
             }
         }
     }
@@ -113,6 +154,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.i(TAG, "onCreate: launch intent action=${intent?.action} extras=${intent?.extras}")
+        usbLogger.log("onCreate: action=${intent?.action} recreated=${savedInstanceState != null} phase=${ConnectionStateHolder.snapshot.phase}")
         registerUsbPermissionReceiver()
         dev.aurolink.app.diagnostics.CrashMarker.consumeLastCrash(this)?.let { summary ->
             Toast.makeText(this, getString(R.string.main_restarted_after_crash, summary), Toast.LENGTH_LONG).show()
@@ -132,6 +174,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(usbPollRunnable)
+        mainHandler.removeCallbacks(postPermissionRetryRunnable)
         if (usbPermissionReceiverRegistered) {
             usbPermissionReceiverRegistered = false
             runCatching { unregisterReceiver(usbPermissionReceiver) }
@@ -151,11 +195,42 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         updateDebugButtonState()
+        observeUsbState("resume")
         updateConnectionUi(ConnectionStateHolder.snapshot)
         refreshReadiness()
         if (AppSettings.autoReconnectUsb(this)) {
             maybeConnectAttachedAccessory(requestPermissionIfNeeded = false)
+        }
+        if (awaitingUsbPermissionResult) {
+            awaitingUsbPermissionResult = false
+            mainHandler.removeCallbacks(postPermissionRetryRunnable)
+            mainHandler.postDelayed(postPermissionRetryRunnable, 350L)
+            mainHandler.postDelayed(postPermissionRetryRunnable, 950L)
+        }
+        mainHandler.removeCallbacks(usbPollRunnable)
+        mainHandler.postDelayed(usbPollRunnable, USB_POLL_INTERVAL_MS)
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        mainHandler.removeCallbacks(usbPollRunnable)
+        super.onPause()
+    }
+
+    private fun observeUsbState(source: String) {
+        val usbManager = runCatching { getSystemService(UsbManager::class.java) }.getOrNull()
+        val acc = runCatching { usbManager?.accessoryList?.firstOrNull() }.getOrNull()
+        val hasPerm = acc != null && runCatching { usbManager?.hasPermission(acc) == true }.getOrDefault(false)
+        val sig = if (acc != null) "${acc.manufacturer}/${acc.model}:perm=$hasPerm" else "none"
+        if (sig != lastObservedUsbSignature) {
+            lastObservedUsbSignature = sig
+            usbLogger.log("usbState($source): $sig phase=${ConnectionStateHolder.snapshot.phase}")
+            updateConnectionUi(ConnectionStateHolder.snapshot)
+            if (source == "poll" && hasPerm && AppSettings.autoReconnectUsb(this)) {
+                maybeConnectAttachedAccessory(requestPermissionIfNeeded = false)
+            }
         }
     }
 
@@ -176,11 +251,15 @@ class MainActivity : Activity() {
 
     private fun startUsbSession(accessory: UsbAccessory) {
         lastUsbStartAttemptMs = SystemClock.elapsedRealtime()
+        usbLogger.log("startUsbSession: ${accessory.manufacturer}/${accessory.model}")
         val serviceIntent = Intent(this, UsbLinkForegroundService::class.java)
             .setAction(UsbLinkForegroundService.ACTION_START_SESSION)
             .putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
         runCatching { startForegroundService(serviceIntent) }
-            .onFailure { Log.w(TAG, "startUsbSession: failed to start foreground service", it) }
+            .onFailure {
+                Log.w(TAG, "startUsbSession: failed to start foreground service", it)
+                usbLogger.log("startUsbSession failed: ${it.message}")
+            }
     }
 
     internal fun maybeConnectAttachedAccessory(
@@ -197,10 +276,13 @@ class MainActivity : Activity() {
         }
         return if (usbManager.hasPermission(accessory)) {
             Log.i(TAG, "maybeConnectAttachedAccessory: reconnecting to attached ${accessory.manufacturer}/${accessory.model}")
+            usbLogger.log("maybeConnectAttachedAccessory: hasPermission=true -> starting session")
             startUsbSession(accessory)
             true
         } else if (requestPermissionIfNeeded) {
             Log.i(TAG, "maybeConnectAttachedAccessory: requesting USB permission for ${accessory.manufacturer}/${accessory.model}")
+            usbLogger.log("maybeConnectAttachedAccessory: requesting USB permission for ${accessory.manufacturer}/${accessory.model}")
+            awaitingUsbPermissionResult = true
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
             val pi = PendingIntent.getBroadcast(
@@ -213,6 +295,150 @@ class MainActivity : Activity() {
             true
         } else {
             false
+        }
+    }
+
+    private fun startWifiQrFlow() {
+        usbLogger.log("wifiQr: button tapped")
+        if (!WifiPermissions.hasPermission(this)) {
+            pendingWifiAction = PendingWifiAction.SCAN_QR
+            val perms = WifiPermissions.requiredPermissions()
+            usbLogger.log("wifiQr: requesting permissions ${perms.joinToString()}")
+            requestPermissions(perms, REQ_WIFI_PERMISSION)
+            return
+        }
+        if (!WifiPermissions.isWifiEnabled(this)) {
+            usbLogger.log("wifiQr: Wi-Fi disabled")
+            Toast.makeText(this, R.string.wifi_qr_wifi_off, Toast.LENGTH_LONG).show()
+            return
+        }
+        launchQrScanner()
+    }
+
+    private fun startSavedWifiReconnect(savedName: String) {
+        usbLogger.log("wifiReconnect: tapped for '$savedName'")
+        if (!WifiPermissions.hasPermission(this)) {
+            pendingWifiAction = PendingWifiAction.RECONNECT_SAVED
+            requestPermissions(WifiPermissions.requiredPermissions(), REQ_WIFI_PERMISSION)
+            return
+        }
+        if (!WifiPermissions.isWifiEnabled(this)) {
+            Toast.makeText(this, R.string.wifi_qr_wifi_off, Toast.LENGTH_LONG).show()
+            return
+        }
+        startWifiSession(
+            targetName = savedName,
+            targetAddress = AppSettings.lastWifiCarAddress(this),
+            targetSn = null,
+            rawQr = null,
+        )
+    }
+
+    private fun launchQrScanner() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .enableAutoZoom()
+            .build()
+        runCatching {
+            GmsBarcodeScanning.getClient(this, options)
+                .startScan()
+                .addOnSuccessListener { barcode ->
+                    handleScannedQr(barcode.rawValue)
+                }
+                .addOnCanceledListener {
+                    usbLogger.log("wifiQr: scanner cancelled")
+                }
+                .addOnFailureListener { error ->
+                    handleScannerFailure(error)
+                }
+        }.onFailure { error ->
+            handleScannerFailure(error)
+        }
+    }
+
+    internal fun handleScannedQr(rawValue: String?) {
+        val parsed = CarbitQrParser.parse(rawValue)
+        if (parsed == null) {
+            usbLogger.log("wifiQr: invalid QR payload len=${rawValue?.length ?: 0}")
+            Toast.makeText(this, R.string.wifi_qr_invalid, Toast.LENGTH_LONG).show()
+            return
+        }
+        usbLogger.log(
+            "wifiQr: parsed deviceName='${parsed.deviceName}' sn='${parsed.sessionSn ?: "-"}' " +
+                "modelId='${parsed.modelId ?: "-"}' action=${parsed.action}",
+        )
+        AppSettings.saveLastWifiCar(this, parsed.deviceName, null)
+        Toast.makeText(this, getString(R.string.wifi_qr_connecting_toast, parsed.deviceName), Toast.LENGTH_SHORT).show()
+        startWifiSession(
+            targetName = parsed.deviceName,
+            targetAddress = null,
+            targetSn = parsed.sessionSn,
+            rawQr = parsed.rawValue,
+        )
+    }
+
+    private fun handleScannerFailure(error: Throwable) {
+        val msg = error.message ?: error.javaClass.simpleName
+        usbLogger.log("wifiQr: scanner failed: $msg")
+        if (isDestroyed || isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.wifi_qr_scanner_fallback_title)
+            .setMessage(getString(R.string.wifi_qr_scanner_fallback_message, msg))
+            .setPositiveButton(R.string.wifi_qr_scanner_fallback_action) { _, _ ->
+                startWifiSession(
+                    targetName = AppSettings.lastWifiCarName(this),
+                    targetAddress = AppSettings.lastWifiCarAddress(this),
+                    targetSn = null,
+                    rawQr = null,
+                )
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    private fun startWifiSession(
+        targetName: String?,
+        targetAddress: String?,
+        targetSn: String?,
+        rawQr: String?,
+    ) {
+        usbLogger.log("startWifiSession: name='${targetName ?: "*"}' addr='${targetAddress ?: "-"}'")
+        val serviceIntent = Intent(this, UsbLinkForegroundService::class.java)
+            .setAction(UsbLinkForegroundService.ACTION_START_WIFI_SESSION)
+            .apply {
+                if (!targetName.isNullOrBlank()) putExtra(UsbLinkForegroundService.EXTRA_WIFI_TARGET_NAME, targetName)
+                if (!targetAddress.isNullOrBlank()) putExtra(UsbLinkForegroundService.EXTRA_WIFI_TARGET_ADDRESS, targetAddress)
+                if (!targetSn.isNullOrBlank()) putExtra(UsbLinkForegroundService.EXTRA_WIFI_TARGET_SN, targetSn)
+                if (!rawQr.isNullOrBlank()) putExtra(UsbLinkForegroundService.EXTRA_WIFI_RAW_QR, rawQr)
+            }
+        runCatching { startForegroundService(serviceIntent) }
+            .onFailure {
+                Log.w(TAG, "startWifiSession: failed to start foreground service", it)
+                usbLogger.log("startWifiSession failed: ${it.message}")
+            }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_WIFI_PERMISSION) return
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        val action = pendingWifiAction
+        pendingWifiAction = null
+        usbLogger.log("wifiQr: permission result granted=$granted pending=$action")
+        if (!granted) {
+            Toast.makeText(this, R.string.wifi_qr_permission_denied, Toast.LENGTH_LONG).show()
+            return
+        }
+        when (action) {
+            PendingWifiAction.SCAN_QR -> startWifiQrFlow()
+            PendingWifiAction.RECONNECT_SAVED -> {
+                AppSettings.lastWifiCarName(this)?.let { startSavedWifiReconnect(it) }
+            }
+            null -> Unit
         }
     }
 
@@ -294,6 +520,7 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION")
         val accessory = intent.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY) ?: return
         Log.i(TAG, "maybeAutoStartOnAttach: launched via attach intent, starting car session")
+        usbLogger.log("maybeAutoStartOnAttach: starting session for ${accessory.manufacturer}/${accessory.model}")
         startUsbSession(accessory)
     }
 
@@ -301,6 +528,7 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         Log.i(TAG, "onNewIntent: action=${intent.action}")
+        usbLogger.log("onNewIntent: action=${intent.action}")
         maybeAutoStartOnAttach(intent)
         maybeStartAaTls(intent)
         if (!dev.aurolink.app.update.UpdateChecker.resumePendingDownload(this) &&
@@ -477,6 +705,10 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             cornerRadius = dp(28)
             elevation = 0f
+            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+            iconPadding = dp(10)
+            iconSize = dp(20)
+            iconTint = ColorStateList.valueOf(Color.parseColor("#090B0E"))
             setBackgroundColor(Color.parseColor("#F3F5F8"))
             setTextColor(Color.parseColor("#090B0E"))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56))
@@ -577,13 +809,15 @@ class MainActivity : Activity() {
         val active = snapshot.phase == ConnectionPhase.STREAMING ||
             snapshot.phase == ConnectionPhase.ATTACHED ||
             snapshot.phase == ConnectionPhase.RECONNECTING
+        val isWifi = snapshot.transportMode == TransportMode.WIFI
+        val attached = if (!active) attachedAccessory() else null
 
         connectionHubView?.setConnectionPhase(snapshot.phase)
 
         statusTitleView?.text = when (snapshot.phase) {
             ConnectionPhase.STREAMING -> getString(R.string.main_state_active)
-            ConnectionPhase.ATTACHED -> getString(R.string.main_state_attached)
-            ConnectionPhase.RECONNECTING -> getString(R.string.main_state_reconnecting)
+            ConnectionPhase.ATTACHED -> getString(if (isWifi) R.string.main_state_wifi_attached else R.string.main_state_attached)
+            ConnectionPhase.RECONNECTING -> getString(if (isWifi) R.string.main_state_wifi_searching else R.string.main_state_reconnecting)
             ConnectionPhase.ERROR -> getString(R.string.main_state_error)
             ConnectionPhase.SNIFFING -> getString(R.string.connection_sniffing)
             ConnectionPhase.DISCONNECTED -> getString(R.string.main_state_waiting)
@@ -591,12 +825,21 @@ class MainActivity : Activity() {
 
         statusSubtitleView?.text = when (snapshot.phase) {
             ConnectionPhase.STREAMING, ConnectionPhase.ATTACHED -> getString(R.string.main_subtitle_active)
-            ConnectionPhase.RECONNECTING -> getString(R.string.connection_reconnect_attempt, snapshot.reconnectAttempts.coerceAtLeast(1))
+            ConnectionPhase.RECONNECTING -> snapshot.statusDetail
+                ?: getString(R.string.connection_reconnect_attempt, snapshot.reconnectAttempts.coerceAtLeast(1))
             ConnectionPhase.ERROR -> snapshot.lastError ?: getString(R.string.connection_unknown_error)
-            else -> getString(R.string.main_subtitle_waiting)
+            else -> if (attached != null) {
+                val modelLabel = listOfNotNull(attached.model, attached.manufacturer)
+                    .firstOrNull { it.isNotBlank() }
+                    ?: "USB"
+                getString(R.string.main_subtitle_usb_needs_permission, modelLabel)
+            } else {
+                getString(R.string.main_subtitle_waiting)
+            }
         }
 
         if (active) {
+            primaryCta?.icon = null
             primaryCta?.text = getString(R.string.main_minimize)
             primaryCta?.setOnClickListener { moveTaskToBack(true) }
             secondaryCta?.text = getString(R.string.action_stop)
@@ -604,20 +847,27 @@ class MainActivity : Activity() {
                 startService(Intent(this, UsbLinkForegroundService::class.java).setAction(UsbLinkForegroundService.ACTION_STOP))
             }
         } else {
-            if (attachedAccessory() != null) {
+            if (attached != null) {
+                primaryCta?.icon = null
                 primaryCta?.text = getString(R.string.main_reconnect_usb)
                 primaryCta?.setOnClickListener {
                     maybeConnectAttachedAccessory(requestPermissionIfNeeded = true, respectCooldown = false)
                 }
+                secondaryCta?.text = getString(R.string.main_connect_wifi_qr)
+                secondaryCta?.setOnClickListener { startWifiQrFlow() }
             } else {
-                primaryCta?.text = getString(R.string.main_start_head_unit_server)
-                primaryCta?.setOnClickListener {
-                    HeadUnitServerLauncher.start(this)
-                    mainHandler.postDelayed({ refreshReadiness() }, 1_800L)
+                primaryCta?.setIconResource(R.drawable.ic_qr_scan)
+                primaryCta?.text = getString(R.string.main_connect_wifi_qr)
+                primaryCta?.setOnClickListener { startWifiQrFlow() }
+                val savedWifiCar = AppSettings.lastWifiCarName(this)
+                if (savedWifiCar != null) {
+                    secondaryCta?.text = getString(R.string.main_reconnect_wifi_saved, savedWifiCar)
+                    secondaryCta?.setOnClickListener { startSavedWifiReconnect(savedWifiCar) }
+                } else {
+                    secondaryCta?.text = getString(R.string.main_setup_checklist)
+                    secondaryCta?.setOnClickListener { open(OnboardingActivity::class.java) }
                 }
             }
-            secondaryCta?.text = getString(R.string.main_setup_checklist)
-            secondaryCta?.setOnClickListener { open(OnboardingActivity::class.java) }
         }
     }
 

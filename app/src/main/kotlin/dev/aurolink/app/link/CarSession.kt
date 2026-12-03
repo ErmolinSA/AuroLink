@@ -21,6 +21,7 @@ import dev.aurolink.app.aa.PassthroughCircuitBreaker
 import dev.aurolink.app.accessibility.HeadUnitServerLauncher
 import dev.aurolink.app.connection.ConnectionPhase
 import dev.aurolink.app.connection.ConnectionStateHolder
+import dev.aurolink.app.connection.TransportMode
 import dev.aurolink.app.diagnostics.DiagnosticLogger
 import dev.aurolink.app.diagnostics.PerfStats
 import dev.aurolink.app.settings.AppSettings
@@ -32,21 +33,37 @@ import dev.aurolink.app.video.CarHomePresentation
 import dev.aurolink.app.video.CarVideoEncoder
 import dev.aurolink.app.video.VideoEncoder
 import dev.aurolink.app.video.WeatherProvider
+import dev.aurolink.app.wifi.CarHello
 import org.json.JSONObject
+import java.net.InetAddress
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * One connection to the head unit: ADB transport, PXC control, mirror
- * control/data, H.264 encoder (or Direct H.264 Passthrough for native AA)
- * and what's on the car screen.
+ * One connection to the head unit: ADB (USB-AOA) or direct TCP (Wi-Fi Direct)
+ * transport, PXC control, mirror control/data, H.264 encoder (or Direct H.264
+ * Passthrough for native AA) and what's on the car screen.
  */
 class CarSession(
     private val context: Context,
-    private val accessory: UsbAccessory,
+    private val accessory: UsbAccessory?,
     private val phone: PhoneActions,
+    private val wifiTarget: WifiTarget? = null,
     private val onEnded: (String) -> Unit,
 ) : MirrorHost {
+
+    constructor(
+        context: Context,
+        accessory: UsbAccessory,
+        phone: PhoneActions,
+        onEnded: (String) -> Unit,
+    ) : this(context, accessory, phone, null, onEnded)
+
+    data class WifiTarget(
+        val host: String,
+        val localAddress: InetAddress?,
+        val deviceName: String,
+    )
 
     interface PhoneActions {
         fun requestScreenCapture()
@@ -56,7 +73,8 @@ class CarSession(
     private enum class VideoSourceMode { ENCODER, AA_PASSTHROUGH }
 
     private val logger = DiagnosticLogger(context, "car-session")
-    private var transport: AdbTransport? = null
+    private var transport: CarTransport? = null
+    @Volatile private var wifiHelloThread: Thread? = null
     private var config: CaptureConfig? = null
     private var lastBitRate: Int = -1
     private var encoder: VideoEncoder? = null
@@ -179,22 +197,112 @@ class CarSession(
     }
 
     fun start(): Boolean {
-        val conn = UsbAccessoryConnection.open(context, accessory) ?: run {
+        val targetWifi = wifiTarget
+        if (targetWifi != null) {
+            return startWifi(targetWifi)
+        }
+        val usbAccessory = accessory ?: run {
+            logger.log("CarSession.start: no USB accessory and no Wi-Fi target")
+            release()
+            return false
+        }
+        val conn = UsbAccessoryConnection.open(context, usbAccessory) ?: run {
             logger.log("openAccessory() returned null")
             release()
             return false
         }
-        logger.log("Opened accessory ${accessory.manufacturer}/${accessory.model}")
+        logger.log("Opened accessory ${usbAccessory.manufacturer}/${usbAccessory.model}")
         if (AppSettings.debugMode(context)) {
             logger.log("Debug mode active -- session startup snapshot:\n${DiagnosticLogger.buildDiagnosticSnapshot(context)}")
         }
         bitrateAdapt.removeCallbacks(debugTelemetryTick)
         bitrateAdapt.postDelayed(debugTelemetryTick, DEBUG_TELEMETRY_INTERVAL_MS)
         ConnectionStateHolder.update {
-            it.copy(phase = ConnectionPhase.ATTACHED, accessoryManufacturer = accessory.manufacturer,
-                accessoryModel = accessory.model, lastError = null, reconnectAttempts = 0)
+            it.copy(
+                phase = ConnectionPhase.ATTACHED,
+                transportMode = TransportMode.USB,
+                accessoryManufacturer = usbAccessory.manufacturer,
+                accessoryModel = usbAccessory.model,
+                lastError = null,
+                reconnectAttempts = 0,
+                statusDetail = null,
+            )
         }
         features.start()
+        val (pxc, ctrl, data) = buildChannels()
+        transport = AdbTransport(conn, logger, { service ->
+            routeService(service, pxc, ctrl, data)
+        }) { reason ->
+            handleTransportClosed(reason)
+        }.also { it.start() }
+        startWeatherUpdates()
+        return true
+    }
+
+    private fun startWifi(target: WifiTarget): Boolean {
+        logger.log("Starting Wi-Fi session to ${target.deviceName} (${target.host}, local=${target.localAddress?.hostAddress})")
+        if (AppSettings.debugMode(context)) {
+            logger.log("Debug mode active -- Wi-Fi session startup snapshot:\n${DiagnosticLogger.buildDiagnosticSnapshot(context)}")
+        }
+        bitrateAdapt.removeCallbacks(debugTelemetryTick)
+        bitrateAdapt.postDelayed(debugTelemetryTick, DEBUG_TELEMETRY_INTERVAL_MS)
+        ConnectionStateHolder.update {
+            it.copy(
+                phase = ConnectionPhase.ATTACHED,
+                transportMode = TransportMode.WIFI,
+                accessoryManufacturer = "Wi-Fi",
+                accessoryModel = target.deviceName,
+                lastError = null,
+                reconnectAttempts = 0,
+                statusDetail = null,
+            )
+        }
+        features.start()
+        val (pxc, ctrl, data) = buildChannels()
+        val sock = SocketTransport(
+            logger = logger,
+            expectedCarHost = target.host,
+            handlerFor = { service -> routeService(service, pxc, ctrl, data) },
+            onClosed = { reason -> handleTransportClosed(reason) },
+        )
+        if (!sock.start()) {
+            logger.log("Wi-Fi SocketTransport failed to bind TCP ports")
+            release()
+            return false
+        }
+        transport = sock
+        wifiHelloThread = Thread({
+            val helloOk = CarHello.send(
+                host = target.host,
+                localAddress = target.localAddress,
+                logger = logger,
+                isCancelled = { released },
+                hasCarConnected = { sock.acceptedConnections > 0 },
+            )
+            logger.log("Wi-Fi CarHello finished: ok=$helloOk accepted=${sock.acceptedConnections}")
+            val deadline = SystemClock.elapsedRealtime() + WIFI_CONNECT_BACK_TIMEOUT_MS
+            while (!released && sock.acceptedConnections == 0 && SystemClock.elapsedRealtime() < deadline) {
+                try {
+                    Thread.sleep(250L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+            }
+            if (!released && sock.acceptedConnections == 0) {
+                sock.stop(
+                    if (helloOk) "Wi-Fi: head unit did not connect back on TCP 10922"
+                    else "Wi-Fi: CarHello on ${target.host}:${CarHello.PORT} failed",
+                )
+            }
+        }, "CarSession-WifiHello").apply {
+            isDaemon = true
+            start()
+        }
+        startWeatherUpdates()
+        return true
+    }
+
+    private fun buildChannels(): Triple<PxcChannel, MirrorControlChannel, MirrorDataChannel> {
         val pxc = PxcChannel(
             logger = logger,
             onClientInfo = { info -> onClientInfo(info) },
@@ -206,36 +314,45 @@ class CarSession(
         ).also { this.pxc = it }
         val ctrl = MirrorControlChannel(logger, this, context)
         val data = MirrorDataChannel(logger, this)
-        transport = AdbTransport(conn, logger, { service ->
-            when (service) {
-                "tcp:10922" -> pxc
-                "tcp:10921" -> ctrl
-                "tcp:10920" -> data
-                else -> null
-            }
-        }) { reason ->
-            Log.i(TAG, "transport closed: $reason")
-            val breakerAction = PassthroughCircuitBreaker.recordDisconnect(
-                context = context,
-                passthroughStartedAtMs = passthroughFirstFrameAtMs,
-                nowMs = SystemClock.elapsedRealtime(),
-                reason = reason,
+        return Triple(pxc, ctrl, data)
+    }
+
+    private fun routeService(
+        service: String,
+        pxc: PxcChannel,
+        ctrl: MirrorControlChannel,
+        data: MirrorDataChannel,
+    ): AdbTransport.StreamHandler? = when (service) {
+        "tcp:10922" -> pxc
+        "tcp:10921" -> ctrl
+        "tcp:10920" -> data
+        else -> null
+    }
+
+    private fun handleTransportClosed(reason: String) {
+        Log.i(TAG, "transport closed: $reason")
+        val breakerAction = PassthroughCircuitBreaker.recordDisconnect(
+            context = context,
+            passthroughStartedAtMs = passthroughFirstFrameAtMs,
+            nowMs = SystemClock.elapsedRealtime(),
+            reason = reason,
+        )
+        if (breakerAction == PassthroughCircuitBreaker.Action.AUTO_DISABLED_PASSTHROUGH) {
+            logger.log("Head unit protection tripped: auto-disabled aa_direct_h264 after repeated quick drops")
+            notifyPassthroughAutoDisabled()
+        } else if (breakerAction == PassthroughCircuitBreaker.Action.SKIP_NEXT_RECONNECT) {
+            logger.log("Head unit protection: quick drop in AA_PASSTHROUGH -- next reconnect will use safe ENCODER")
+        }
+        release()
+        val phase = if (reason == "stopped by user") ConnectionPhase.DISCONNECTED else ConnectionPhase.ERROR
+        ConnectionStateHolder.update {
+            it.copy(
+                phase = phase,
+                lastError = if (phase == ConnectionPhase.ERROR) reason else null,
+                statusDetail = null,
             )
-            if (breakerAction == PassthroughCircuitBreaker.Action.AUTO_DISABLED_PASSTHROUGH) {
-                logger.log("Head unit protection tripped: auto-disabled aa_direct_h264 after repeated quick drops")
-                notifyPassthroughAutoDisabled()
-            } else if (breakerAction == PassthroughCircuitBreaker.Action.SKIP_NEXT_RECONNECT) {
-                logger.log("Head unit protection: quick drop in AA_PASSTHROUGH -- next reconnect will use safe ENCODER")
-            }
-            release()
-            val phase = if (reason == "stopped by user") ConnectionPhase.DISCONNECTED else ConnectionPhase.ERROR
-            ConnectionStateHolder.update {
-                it.copy(phase = phase, lastError = if (phase == ConnectionPhase.ERROR) reason else null)
-            }
-            onEnded(reason)
-        }.also { it.start() }
-        startWeatherUpdates()
-        return true
+        }
+        onEnded(reason)
     }
 
     @Volatile private var weatherThread: Thread? = null
@@ -298,6 +415,8 @@ class CarSession(
         aaDecoder = null
         weatherThread?.interrupt()
         weatherThread = null
+        wifiHelloThread?.interrupt()
+        wifiHelloThread = null
         Handler(Looper.getMainLooper()).post { features.stop() }
         releaseEncoder()
         display.release()
@@ -1263,6 +1382,7 @@ class CarSession(
         private const val BITRATE_ADAPT_INTERVAL_MS = 2_000L
         private const val BITRATE_ADAPT_LOG_REPEAT_RATIO = 0.03f
         private const val DEBUG_TELEMETRY_INTERVAL_MS = 5_000L
+        private const val WIFI_CONNECT_BACK_TIMEOUT_MS = 12_000L
 
         // AA's head unit server never answers again after a connection we close, so probe by bind, not connect.
         internal fun isListening(port: Int): Boolean = runCatching {

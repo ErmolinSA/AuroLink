@@ -181,4 +181,17 @@ object AppSettings {
     fun setCarBodyColor(context: Context, color: CarBodyColor) {
         prefs(context).edit().putString("car_body_color", color.key).apply()
     }
+
+    fun lastWifiCarName(context: Context): String? =
+        prefs(context).getString("wifi_last_car_name", null)?.takeIf { it.isNotBlank() }
+
+    fun lastWifiCarAddress(context: Context): String? =
+        prefs(context).getString("wifi_last_car_address", null)?.takeIf { it.isNotBlank() }
+
+    fun saveLastWifiCar(context: Context, name: String?, address: String?) {
+        val editor = prefs(context).edit()
+        if (!name.isNullOrBlank()) editor.putString("wifi_last_car_name", name.trim())
+        if (!address.isNullOrBlank()) editor.putString("wifi_last_car_address", address.trim())
+        editor.apply()
+    }
 }

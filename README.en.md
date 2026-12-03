@@ -22,7 +22,7 @@ Works with vehicles equipped with CarbitLink / EasyConnection head units (**Jeto
 
 👉 **[Download the latest AuroLink APK from Releases](https://github.com/ErmolinSA/AuroLink/releases/latest)**
 
-> Pick **`AuroLink-1.3.2-release.apk`** (signed release build, package `dev.aurolink.app`).  
+> Pick **`AuroLink-1.3.3-release.apk`** (signed release build, package `dev.aurolink.app`).  
 > Requires **Android 10 or newer** and **Android Auto** installed (usually pre-installed on Android).
 
 ---
@@ -30,7 +30,7 @@ Works with vehicles equipped with CarbitLink / EasyConnection head units (**Jeto
 ## 3-Minute Setup Guide
 
 ### Step 1. Install the APK
-1. Download `AuroLink-1.3.2-release.apk` to your phone and open it.
+1. Download `AuroLink-1.3.3-release.apk` to your phone and open it.
 2. If Android asks for permission to install from your browser / Telegram, enable **"Allow from this source"**.
 3. **Why does Google Play Protect show a warning?**  
    AuroLink is distributed directly via GitHub (outside Google Play), so Android and Play Protect show a standard warning for sideloaded APKs. All source code is open right here in this repository.  

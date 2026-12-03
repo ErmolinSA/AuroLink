@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.usb.UsbManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
@@ -317,6 +318,27 @@ class DiagnosticLogger(
             val notify = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || runCatching {
                 appCtx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             }.getOrDefault(false)
+            val wifiDirectPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                runCatching {
+                    appCtx.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+                }.getOrDefault(false)
+            } else {
+                runCatching {
+                    appCtx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                }.getOrDefault(false)
+            }
+            val usbSnapshot = runCatching {
+                val um = appCtx.getSystemService(UsbManager::class.java)
+                val list = um?.accessoryList
+                if (list.isNullOrEmpty()) {
+                    "none"
+                } else {
+                    list.joinToString(", ") { acc ->
+                        val perm = runCatching { um.hasPermission(acc) }.getOrDefault(false)
+                        "${acc.manufacturer}/${acc.model}(perm=$perm)"
+                    }
+                }
+            }.getOrDefault("error")
             val btOutputs = runCatching {
                 val am = appCtx.getSystemService(AudioManager::class.java)
                 am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -336,8 +358,10 @@ class DiagnosticLogger(
                 appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL} (device=${Build.DEVICE}, Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})")
                 appendLine("locale: ${appCtx.resources.configuration.locales[0]}")
                 appendLine("--- CONNECTION & RUNTIME ---")
-                appendLine("phase: ${snap.phase}")
+                appendLine("phase: ${snap.phase} transport=${snap.transportMode}")
                 appendLine("accessory: ${snap.accessoryManufacturer ?: "-"} / ${snap.accessoryModel ?: "-"}")
+                appendLine("usbAccessories: $usbSnapshot")
+                appendLine("wifiCar: name=${AppSettings.lastWifiCarName(appCtx) ?: "-"} addr=${AppSettings.lastWifiCarAddress(appCtx) ?: "-"}")
                 appendLine("bytes: read=${snap.bytesRead} written=${snap.bytesWritten} reconnectAttempts=${snap.reconnectAttempts}")
                 appendLine("lastError: ${snap.lastError ?: "-"}")
                 appendLine("carScreenInfo: ${CarScreenInfo.width}x${CarScreenInfo.height} portrait=${CarScreenInfo.isPortrait} btMac=${CarScreenInfo.bluetoothAddress ?: "-"}")
@@ -346,7 +370,7 @@ class DiagnosticLogger(
                 appendLine("aaDecode: ${PerfStats.aaDecodeSummary(null)}")
                 appendLine("huSafety: ${PassthroughCircuitBreaker.statusSummary(appCtx)}")
                 appendLine("--- READINESS & AUDIO ---")
-                appendLine("permissions: accessibility=$a11y batteryExempt=$battery mic=$mic notifications=$notify")
+                appendLine("permissions: accessibility=$a11y batteryExempt=$battery mic=$mic notifications=$notify wifiDirect=$wifiDirectPerm")
                 appendLine("btAudioOutputs: $btOutputs")
                 appendLine("--- SETTINGS ---")
                 appendLine("debugMode=${AppSettings.debugMode(appCtx)} verboseLogging=${AppSettings.verboseLogging(appCtx)} debugOverlay=${AppSettings.debugOverlay(appCtx)} autoSaveCrash=${AppSettings.autoSaveCrashLog(appCtx)}")

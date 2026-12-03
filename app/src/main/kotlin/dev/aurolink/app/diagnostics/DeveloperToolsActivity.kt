@@ -478,6 +478,8 @@ class DeveloperToolsActivity : Activity() {
             }
             LogFilter.USB -> lines.filter { line ->
                 line.contains("usb", ignoreCase = true) ||
+                    line.contains("wifi", ignoreCase = true) ||
+                    line.contains("[service]", ignoreCase = true) ||
                     line.contains("adb", ignoreCase = true) ||
                     line.contains("pxc", ignoreCase = true) ||
                     line.contains("[car-session]", ignoreCase = true) ||

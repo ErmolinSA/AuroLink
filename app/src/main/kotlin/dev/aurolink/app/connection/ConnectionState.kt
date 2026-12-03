@@ -17,6 +17,11 @@ enum class ConnectionPhase {
     ERROR,
 }
 
+enum class TransportMode {
+    USB,
+    WIFI,
+}
+
 fun ConnectionPhase.localizedName(context: Context): String = context.getString(
     when (this) {
         ConnectionPhase.DISCONNECTED -> R.string.connection_disconnected
@@ -30,12 +35,14 @@ fun ConnectionPhase.localizedName(context: Context): String = context.getString(
 
 data class ConnectionSnapshot(
     val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
+    val transportMode: TransportMode = TransportMode.USB,
     val accessoryManufacturer: String? = null,
     val accessoryModel: String? = null,
     val bytesRead: Long = 0,
     val bytesWritten: Long = 0,
     val lastError: String? = null,
     val reconnectAttempts: Int = 0,
+    val statusDetail: String? = null,
 )
 
 /**

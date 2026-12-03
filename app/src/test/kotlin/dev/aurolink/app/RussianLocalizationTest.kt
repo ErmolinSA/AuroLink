@@ -80,10 +80,10 @@ class RussianLocalizationTest {
         try {
             val text = visibleText(main.get().findViewById(android.R.id.content))
             assertTrue(text, text.contains("AuroLink"))
-            assertTrue(text, text.contains("Ожидание USB"))
-            assertTrue(text, text.contains("Запустить Android Auto"))
+            assertTrue(text, text.contains("Ожидание подключения"))
+            assertTrue(text, text.contains("Подключить по Wi-Fi (QR)"))
             assertTrue(text, text.contains("Готовность"))
-            assertFalse(text, text.contains("Waiting for USB"))
+            assertFalse(text, text.contains("Waiting for connection"))
             assertFalse(text, text.contains("Setup checklist"))
         } finally {
             main.pause().stop().destroy()
@@ -221,7 +221,8 @@ class RussianLocalizationTest {
         val main = Robolectric.buildActivity(MainActivity::class.java).setup()
         try {
             val text = visibleText(main.get().findViewById(android.R.id.content))
-            assertTrue("Expected Russian status on en locale, got:\n$text", text.contains("Ожидание USB"))
+            assertTrue("Expected Russian status on en locale, got:\n$text", text.contains("Ожидание подключения"))
+            assertTrue(text, text.contains("Подключить по Wi-Fi (QR)"))
             assertTrue(text, text.contains("Готовность"))
             assertFalse(text, text.contains("Setup checklist"))
         } finally {

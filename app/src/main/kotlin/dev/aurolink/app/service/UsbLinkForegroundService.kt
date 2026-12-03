@@ -29,8 +29,13 @@ import dev.aurolink.app.connection.ConnectionPhase
 import dev.aurolink.app.connection.ConnectionRecoveryPolicy
 import dev.aurolink.app.connection.ConnectionSnapshot
 import dev.aurolink.app.connection.ConnectionStateHolder
+import dev.aurolink.app.connection.TransportMode
 import dev.aurolink.app.diagnostics.AdbHandshakeProbe
+import dev.aurolink.app.diagnostics.DiagnosticLogger
 import dev.aurolink.app.diagnostics.UsbSnifferDiagnostic
+import dev.aurolink.app.settings.AppSettings
+import dev.aurolink.app.wifi.WifiDirectConnector
+import java.net.InetAddress
 
 /**
  * Keeps the USB link alive while the app is backgrounded (screen off is
@@ -41,10 +46,13 @@ import dev.aurolink.app.diagnostics.UsbSnifferDiagnostic
 class UsbLinkForegroundService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
+    private val serviceLogger by lazy { DiagnosticLogger(this, "service") }
+    private val wifiLogger by lazy { DiagnosticLogger(this, "wifi") }
     private var wakeLock: PowerManager.WakeLock? = null
     private var sniffer: UsbSnifferDiagnostic? = null
     private var adbProbe: AdbHandshakeProbe? = null
     private var session: CarSession? = null
+    private var wifiConnector: WifiDirectConnector? = null
     private var pendingProjection: Pair<Int, Intent>? = null
     private var pendingAccessory: UsbAccessory? = null
     private var detachStopRunnable: Runnable? = null
@@ -86,7 +94,12 @@ class UsbLinkForegroundService : Service() {
     // reconnect loop, notification gone.
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (ConnectionStateHolder.snapshot.transportMode == TransportMode.WIFI) {
+                serviceLogger.log("USB_ACCESSORY_DETACHED ignored during active Wi-Fi session")
+                return
+            }
             Log.i(TAG, "USB_ACCESSORY_DETACHED -- stopping in 30s unless reattached")
+            serviceLogger.log("USB_ACCESSORY_DETACHED -- stopping in 30s unless reattached")
             detachStopRunnable?.let { handler.removeCallbacks(it) }
             val runnable = Runnable {
                 detachStopRunnable = null
@@ -119,10 +132,12 @@ class UsbLinkForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.i(TAG, "onStartCommand: action=${intent?.action}")
+        serviceLogger.log("onStartCommand: action=${intent?.action}")
         when (intent?.action) {
             ACTION_START_SNIFFER -> handleStart(intent) { accessory -> beginSniffing(accessory) }
             ACTION_START_ADB_PROBE -> handleStart(intent) { accessory -> beginAdbProbe(accessory) }
             ACTION_START_SESSION -> handleStart(intent) { accessory -> beginSession(accessory) }
+            ACTION_START_WIFI_SESSION -> handleStartWifi(intent)
             ACTION_PROJECTION_GRANTED -> onProjectionGranted(intent)
             ACTION_PROJECTION_DENIED -> {
                 cancelCaptureNotification()
@@ -130,8 +145,9 @@ class UsbLinkForegroundService : Service() {
             }
             ACTION_STOP -> {
                 Log.i(TAG, "onStartCommand: ACTION_STOP")
+                serviceLogger.log("ACTION_STOP requested by user")
                 stopping = true
-                stopSelfCleanly(resetToDisconnected = true)
+                stopSelfCleanly(resetToDisconnected = true, removeWifiGroup = true)
             }
         }
         return START_NOT_STICKY
@@ -141,13 +157,17 @@ class UsbLinkForegroundService : Service() {
         val accessory = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
         if (accessory == null) {
             Log.w(TAG, "handleStart: ${intent.action} with no EXTRA_ACCESSORY")
-            if (session == null && sniffer == null && adbProbe == null) {
+            serviceLogger.log("handleStart: ${intent.action} missing EXTRA_ACCESSORY")
+            if (session == null && sniffer == null && adbProbe == null && wifiConnector == null) {
                 runCatching { startForegroundWithMic() }
                 stopSelfCleanly()
             }
             return
         }
         Log.i(TAG, "handleStart: ${intent.action} with accessory=${accessory.manufacturer}/${accessory.model}")
+        serviceLogger.log("handleStart: ${intent.action} accessory=${accessory.manufacturer}/${accessory.model}")
+        wifiConnector?.stop(removeGroup = false)
+        wifiConnector = null
         detachStopRunnable?.let { handler.removeCallbacks(it) }
         detachStopRunnable = null
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
@@ -159,12 +179,18 @@ class UsbLinkForegroundService : Service() {
             true
         } catch (e: SecurityException) {
             Log.w(TAG, "startForeground(connectedDevice) refused -- accessory permission likely lapsed", e)
-            ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.ERROR, lastError = "No USB accessory permission") }
+            serviceLogger.log("startForeground refused (USB): ${e.message}")
+            ConnectionStateHolder.update {
+                it.copy(phase = ConnectionPhase.ERROR, lastError = "No USB accessory permission", statusDetail = null)
+            }
             stopSelf()
             false
         } catch (e: IllegalStateException) {
             Log.w(TAG, "startForeground(connectedDevice) not allowed in current app state", e)
-            ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.ERROR, lastError = "Foreground service start blocked") }
+            serviceLogger.log("startForeground blocked (USB): ${e.message}")
+            ConnectionStateHolder.update {
+                it.copy(phase = ConnectionPhase.ERROR, lastError = "Foreground service start blocked", statusDetail = null)
+            }
             stopSelf()
             false
         }
@@ -172,6 +198,171 @@ class UsbLinkForegroundService : Service() {
             pendingAccessory = accessory
             acquireWakeLock()
             begin(accessory)
+        }
+    }
+
+    private fun handleStartWifi(intent: Intent) {
+        val targetName = intent.getStringExtra(EXTRA_WIFI_TARGET_NAME)?.trim()?.takeIf { it.isNotEmpty() }
+        val targetAddress = intent.getStringExtra(EXTRA_WIFI_TARGET_ADDRESS)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: AppSettings.lastWifiCarAddress(this)
+        val targetSn = intent.getStringExtra(EXTRA_WIFI_TARGET_SN)?.trim()?.takeIf { it.isNotEmpty() }
+        val rawQr = intent.getStringExtra(EXTRA_WIFI_RAW_QR)
+        serviceLogger.log("handleStartWifi: targetName='${targetName ?: "*"}' addr='${targetAddress ?: "-"}' sn='${targetSn ?: "-"}'")
+        if (!rawQr.isNullOrBlank()) {
+            wifiLogger.log("QR payload: $rawQr")
+        }
+
+        detachStopRunnable?.let { handler.removeCallbacks(it) }
+        detachStopRunnable = null
+        transportReconnectRunnable?.let { handler.removeCallbacks(it) }
+        transportReconnectRunnable = null
+        transportReconnectAttempts = 0
+        pendingAccessory = null
+        stopping = false
+
+        val started = try {
+            startForegroundWithMic()
+            true
+        } catch (e: SecurityException) {
+            Log.w(TAG, "startForeground(connectedDevice) refused for Wi-Fi", e)
+            serviceLogger.log("startForeground refused (Wi-Fi): ${e.message}")
+            ConnectionStateHolder.update {
+                it.copy(
+                    phase = ConnectionPhase.ERROR,
+                    transportMode = TransportMode.WIFI,
+                    lastError = "Не удалось запустить фоновую службу Wi-Fi",
+                    statusDetail = null,
+                )
+            }
+            stopSelf()
+            false
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "startForeground(connectedDevice) not allowed for Wi-Fi", e)
+            serviceLogger.log("startForeground blocked (Wi-Fi): ${e.message}")
+            ConnectionStateHolder.update {
+                it.copy(
+                    phase = ConnectionPhase.ERROR,
+                    transportMode = TransportMode.WIFI,
+                    lastError = "Фоновый запуск Wi-Fi заблокирован системой",
+                    statusDetail = null,
+                )
+            }
+            stopSelf()
+            false
+        }
+        if (!started) return
+
+        sniffer?.stop()
+        sniffer = null
+        adbProbe?.stop()
+        adbProbe = null
+        session?.stop()
+        session = null
+        wifiConnector?.stop(removeGroup = false)
+        wifiConnector = null
+        acquireWakeLock()
+
+        val initialDetail = if (targetName != null) {
+            "Поиск $targetName по Wi-Fi…"
+        } else {
+            "Поиск автомобиля по Wi-Fi…"
+        }
+        ConnectionStateHolder.update {
+            it.copy(
+                phase = ConnectionPhase.RECONNECTING,
+                transportMode = TransportMode.WIFI,
+                accessoryManufacturer = "Wi-Fi",
+                accessoryModel = targetName ?: "CarbitLink",
+                lastError = null,
+                reconnectAttempts = 0,
+                statusDetail = initialDetail,
+            )
+        }
+
+        val connector = WifiDirectConnector(
+            context = this,
+            targetName = targetName,
+            rememberedAddress = targetAddress,
+            logger = wifiLogger,
+            listener = object : WifiDirectConnector.Listener {
+                override fun onStatusUpdate(detail: String) {
+                    if (stopping) return
+                    ConnectionStateHolder.update { it.copy(statusDetail = detail) }
+                }
+
+                override fun onPeerConnected(peerName: String, peerAddress: String?) {
+                    AppSettings.saveLastWifiCar(this@UsbLinkForegroundService, peerName, peerAddress)
+                }
+
+                override fun onCarReachable(host: String, localAddress: InetAddress?, carName: String) {
+                    if (stopping) return
+                    AppSettings.saveLastWifiCar(this@UsbLinkForegroundService, carName, null)
+                    beginWifiSession(host, localAddress, carName)
+                }
+
+                override fun onGroupLost() {
+                    if (stopping) return
+                    wifiLogger.log("Wi-Fi Direct group lost -- stopping Wi-Fi session")
+                    if (session != null) {
+                        session?.stop()
+                    } else {
+                        stopSelfCleanly(resetToDisconnected = true, removeWifiGroup = false)
+                    }
+                }
+
+                override fun onFailed(reason: String) {
+                    if (stopping) return
+                    wifiLogger.log("Wi-Fi Direct failed: $reason")
+                    ConnectionStateHolder.update {
+                        it.copy(
+                            phase = ConnectionPhase.ERROR,
+                            transportMode = TransportMode.WIFI,
+                            lastError = reason,
+                            statusDetail = null,
+                        )
+                    }
+                    stopSelfCleanly(resetToDisconnected = false, removeWifiGroup = false)
+                }
+            },
+        )
+        wifiConnector = connector
+        if (!connector.start()) {
+            wifiConnector = null
+        }
+    }
+
+    private fun beginWifiSession(host: String, localAddress: InetAddress?, carName: String) {
+        serviceLogger.log("beginWifiSession: host=$host local=${localAddress?.hostAddress} car='$carName'")
+        session?.stop()
+        lateinit var s: CarSession
+        s = CarSession(
+            context = this,
+            accessory = null,
+            phone = phoneActions,
+            onEnded = { reason ->
+                handler.post {
+                    if (session !== s) return@post
+                    Log.i(TAG, "Wi-Fi session ended: $reason")
+                    serviceLogger.log("Wi-Fi session ended: $reason")
+                    session = null
+                    stopSelfCleanly(resetToDisconnected = reason == "stopped by user", removeWifiGroup = false)
+                }
+            },
+            wifiTarget = CarSession.WifiTarget(host, localAddress, carName),
+        )
+        session = s
+        if (!s.start()) {
+            s.stop()
+            session = null
+            ConnectionStateHolder.update {
+                it.copy(
+                    phase = ConnectionPhase.ERROR,
+                    transportMode = TransportMode.WIFI,
+                    lastError = "Не удалось открыть Wi-Fi TCP порты",
+                    statusDetail = null,
+                )
+            }
+            stopSelfCleanly(resetToDisconnected = false, removeWifiGroup = false)
         }
     }
 
@@ -213,12 +404,14 @@ class UsbLinkForegroundService : Service() {
                 TAG,
                 "beginSession: no USB permission for attached ${liveAccessory.manufacturer}/${liveAccessory.model} -- stopping reconnect cleanly",
             )
+            serviceLogger.log("beginSession: no USB permission for attached ${liveAccessory.manufacturer}/${liveAccessory.model} -- stopping cleanly")
             stopSelfCleanly(resetToDisconnected = true)
             return
         }
         val targetAccessory = liveAccessory ?: accessory
         pendingAccessory = targetAccessory
         Log.i(TAG, "beginSession: ${targetAccessory.manufacturer}/${targetAccessory.model}")
+        serviceLogger.log("beginSession: target=${targetAccessory.manufacturer}/${targetAccessory.model} live=${liveAccessory != null}")
         sniffer?.stop()
         sniffer = null
         adbProbe?.stop()
@@ -327,6 +520,8 @@ class UsbLinkForegroundService : Service() {
         stopping = true
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectRunnable = null
+        wifiConnector?.stop(removeGroup = false)
+        wifiConnector = null
         session?.stop()
         session = null
         ConnectionStateHolder.removeListener(stateListener)
@@ -383,7 +578,12 @@ class UsbLinkForegroundService : Service() {
         }
         transportReconnectAttempts++
         ConnectionStateHolder.update {
-            it.copy(phase = ConnectionPhase.RECONNECTING, reconnectAttempts = transportReconnectAttempts)
+            it.copy(
+                phase = ConnectionPhase.RECONNECTING,
+                transportMode = TransportMode.USB,
+                reconnectAttempts = transportReconnectAttempts,
+                statusDetail = null,
+            )
         }
         val delayMs = (TRANSPORT_RECONNECT_BASE_DELAY_MS * (1L shl (transportReconnectAttempts - 1).coerceAtMost(4)))
             .coerceAtMost(TRANSPORT_RECONNECT_MAX_DELAY_MS)
@@ -396,12 +596,14 @@ class UsbLinkForegroundService : Service() {
         handler.postDelayed(runnable, delayMs)
     }
 
-    private fun stopSelfCleanly(resetToDisconnected: Boolean = false) {
+    private fun stopSelfCleanly(resetToDisconnected: Boolean = false, removeWifiGroup: Boolean = false) {
         cancelCaptureNotification()
         stopping = true
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectRunnable = null
         pendingProjection = null
+        wifiConnector?.stop(removeGroup = removeWifiGroup)
+        wifiConnector = null
         session?.stop()
         session = null
         sniffer?.stop()
@@ -410,7 +612,7 @@ class UsbLinkForegroundService : Service() {
         adbProbe = null
         if (resetToDisconnected) {
             ConnectionStateHolder.update {
-                it.copy(phase = ConnectionPhase.DISCONNECTED, lastError = null, reconnectAttempts = 0)
+                it.copy(phase = ConnectionPhase.DISCONNECTED, lastError = null, reconnectAttempts = 0, statusDetail = null)
             }
         }
         releaseWakeLock()
@@ -468,7 +670,8 @@ class UsbLinkForegroundService : Service() {
                 )
                 getString(R.string.connection_usb_sniffer_bytes, bytes)
             }
-            ConnectionPhase.RECONNECTING -> getString(R.string.connection_reconnect_attempt, snapshot.reconnectAttempts)
+            ConnectionPhase.RECONNECTING -> snapshot.statusDetail
+                ?: getString(R.string.connection_reconnect_attempt, snapshot.reconnectAttempts)
             ConnectionPhase.ERROR -> getString(
                 R.string.connection_error_detail,
                 snapshot.lastError ?: getString(R.string.connection_unknown_error),
@@ -498,9 +701,14 @@ class UsbLinkForegroundService : Service() {
         const val ACTION_START_ADB_PROBE = "dev.aurolink.app.service.action.START_ADB_PROBE"
         const val ACTION_STOP = "dev.aurolink.app.service.action.STOP"
         const val ACTION_START_SESSION = "dev.aurolink.app.service.action.START_SESSION"
+        const val ACTION_START_WIFI_SESSION = "dev.aurolink.app.service.action.START_WIFI_SESSION"
         const val ACTION_PROJECTION_GRANTED = "dev.aurolink.app.service.action.PROJECTION_GRANTED"
         const val ACTION_PROJECTION_DENIED = "dev.aurolink.app.service.action.PROJECTION_DENIED"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_WIFI_TARGET_NAME = "wifi_target_name"
+        const val EXTRA_WIFI_TARGET_ADDRESS = "wifi_target_address"
+        const val EXTRA_WIFI_TARGET_SN = "wifi_target_sn"
+        const val EXTRA_WIFI_RAW_QR = "wifi_raw_qr"
     }
 }

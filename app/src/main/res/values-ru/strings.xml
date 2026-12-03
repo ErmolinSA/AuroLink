@@ -45,6 +45,9 @@
     <string name="main_ready_connect_action">Подключить →</string>
     <string name="main_ready_setup_action">Настроить →</string>
     <string name="main_minimize">Свернуть в фон</string>
+    <string name="main_stop_confirm_title">Отключить автомобиль?</string>
+    <string name="main_stop_confirm_message">Активная сессия Android Auto будет завершена.</string>
+    <string name="main_stop_confirm_action">Отключить</string>
     <string name="main_choose_car_color">Цвет автомобиля</string>
     <string name="car_color_graphite">Графит</string>
     <string name="car_color_black">Чёрный</string>

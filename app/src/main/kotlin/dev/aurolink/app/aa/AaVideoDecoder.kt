@@ -35,6 +35,7 @@ class AaVideoDecoder(
     private var thread: HandlerThread? = null
     private var freeInputs = LinkedBlockingQueue<Int>()
     private var feedCount = 0
+    private var lastSubmittedPtsUs = -1L
     @Volatile
     private var stopped = true
 
@@ -135,7 +136,13 @@ class AaVideoDecoder(
                 return
             }
             buffer.put(nal)
-            c.queueInputBuffer(index, 0, nal.size, timestampUs, 0)
+            val safePtsUs = if (lastSubmittedPtsUs >= 0L && timestampUs <= lastSubmittedPtsUs) {
+                lastSubmittedPtsUs + 1L
+            } else {
+                timestampUs.coerceAtLeast(0L)
+            }
+            lastSubmittedPtsUs = safePtsUs
+            c.queueInputBuffer(index, 0, nal.size, safePtsUs, 0)
             queued = true
             dev.aurolink.app.diagnostics.PerfStats.recordAaSubmitted()
         } catch (e: Exception) {
@@ -157,6 +164,7 @@ class AaVideoDecoder(
     @Synchronized
     fun stop() {
         stopped = true
+        lastSubmittedPtsUs = -1L
         freeInputs.clear()
         codec?.let {
             runCatching { it.stop() }

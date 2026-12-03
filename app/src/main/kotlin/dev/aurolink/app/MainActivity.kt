@@ -76,6 +76,7 @@ class MainActivity : Activity() {
         private const val ACTION_USB_PERMISSION_SUFFIX = ".USB_PERMISSION"
         private const val USB_RECONNECT_COOLDOWN_MS = 3_000L
         private const val USB_POLL_INTERVAL_MS = 2_000L
+        private const val CTA_TRANSITION_GUARD_MS = 750L
         private const val REQ_WIFI_PERMISSION = 4201
     }
 
@@ -89,6 +90,9 @@ class MainActivity : Activity() {
     private var awaitingUsbPermissionResult = false
     private var pendingWifiAction: PendingWifiAction? = null
     private var isActivityResumed = false
+    private var wasActiveUi = false
+    private var activeToIdleAtMs = 0L
+    private var stopConfirmDialog: AlertDialog? = null
 
     private val usbPollRunnable = object : Runnable {
         override fun run() {
@@ -174,6 +178,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopConfirmDialog?.dismiss()
+        stopConfirmDialog = null
         mainHandler.removeCallbacks(usbPollRunnable)
         mainHandler.removeCallbacks(postPermissionRetryRunnable)
         if (usbPermissionReceiverRegistered) {
@@ -719,10 +725,15 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(textSecondary)
-            setPadding(dp(16), dp(14), dp(16), dp(6))
+            setPadding(dp(16), dp(14), dp(16), dp(8))
             isClickable = true
             isFocusable = true
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(18)
+            }
         }.also { root.addView(it) }
 
         val scroll = ScrollView(this).apply {
@@ -838,13 +849,29 @@ class MainActivity : Activity() {
             }
         }
 
+        if (wasActiveUi && !active) {
+            activeToIdleAtMs = SystemClock.elapsedRealtime()
+            stopConfirmDialog?.dismiss()
+            stopConfirmDialog = null
+        }
+        wasActiveUi = active
+
         if (active) {
             primaryCta?.icon = null
             primaryCta?.text = getString(R.string.main_minimize)
-            primaryCta?.setOnClickListener { moveTaskToBack(true) }
+            primaryCta?.setOnClickListener {
+                usbLogger.log("cta: minimize tapped (phase=${snapshot.phase})")
+                moveTaskToBack(true)
+            }
             secondaryCta?.text = getString(R.string.action_stop)
             secondaryCta?.setOnClickListener {
-                startService(Intent(this, UsbLinkForegroundService::class.java).setAction(UsbLinkForegroundService.ACTION_STOP))
+                val livePhase = ConnectionStateHolder.snapshot.phase
+                if (livePhase == ConnectionPhase.STREAMING || livePhase == ConnectionPhase.ATTACHED) {
+                    confirmStopActiveSession(livePhase)
+                } else {
+                    usbLogger.log("cta: stop tapped (phase=$livePhase)")
+                    sendStopToService()
+                }
             }
         } else {
             if (attached != null) {
@@ -858,7 +885,13 @@ class MainActivity : Activity() {
             } else {
                 primaryCta?.setIconResource(R.drawable.ic_qr_scan)
                 primaryCta?.text = getString(R.string.main_connect_wifi_qr)
-                primaryCta?.setOnClickListener { startWifiQrFlow() }
+                primaryCta?.setOnClickListener {
+                    if (isCtaTransitionGuarded()) {
+                        usbLogger.log("cta: wifiQr ignored during transition guard")
+                        return@setOnClickListener
+                    }
+                    startWifiQrFlow()
+                }
                 val savedWifiCar = AppSettings.lastWifiCarName(this)
                 if (savedWifiCar != null) {
                     secondaryCta?.text = getString(R.string.main_reconnect_wifi_saved, savedWifiCar)
@@ -869,6 +902,32 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun isCtaTransitionGuarded(): Boolean {
+        val transitionAt = activeToIdleAtMs
+        if (transitionAt <= 0L) return false
+        return SystemClock.elapsedRealtime() - transitionAt < CTA_TRANSITION_GUARD_MS
+    }
+
+    private fun confirmStopActiveSession(phase: ConnectionPhase) {
+        if (isDestroyed || isFinishing) return
+        usbLogger.log("cta: stop confirm shown (phase=$phase)")
+        stopConfirmDialog?.dismiss()
+        stopConfirmDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.main_stop_confirm_title)
+            .setMessage(R.string.main_stop_confirm_message)
+            .setPositiveButton(R.string.main_stop_confirm_action) { _, _ ->
+                usbLogger.log("cta: stop confirmed")
+                sendStopToService()
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .setOnDismissListener { stopConfirmDialog = null }
+            .show()
+    }
+
+    private fun sendStopToService() {
+        startService(Intent(this, UsbLinkForegroundService::class.java).setAction(UsbLinkForegroundService.ACTION_STOP))
     }
 
     private fun refreshReadiness() {

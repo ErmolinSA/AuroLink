@@ -166,7 +166,7 @@ class UsbLinkForegroundService : Service() {
         }
         Log.i(TAG, "handleStart: ${intent.action} with accessory=${accessory.manufacturer}/${accessory.model}")
         serviceLogger.log("handleStart: ${intent.action} accessory=${accessory.manufacturer}/${accessory.model}")
-        wifiConnector?.stop(removeGroup = false)
+        wifiConnector?.stop(removeGroup = true)
         wifiConnector = null
         detachStopRunnable?.let { handler.removeCallbacks(it) }
         detachStopRunnable = null
@@ -174,6 +174,15 @@ class UsbLinkForegroundService : Service() {
         transportReconnectRunnable = null
         transportReconnectAttempts = 0
         stopping = false
+        ConnectionStateHolder.update {
+            it.copy(
+                transportMode = TransportMode.USB,
+                accessoryManufacturer = accessory.manufacturer,
+                accessoryModel = accessory.model,
+                lastError = null,
+                statusDetail = null,
+            )
+        }
         val started = try {
             startForegroundWithMic()
             true
@@ -181,7 +190,12 @@ class UsbLinkForegroundService : Service() {
             Log.w(TAG, "startForeground(connectedDevice) refused -- accessory permission likely lapsed", e)
             serviceLogger.log("startForeground refused (USB): ${e.message}")
             ConnectionStateHolder.update {
-                it.copy(phase = ConnectionPhase.ERROR, lastError = "No USB accessory permission", statusDetail = null)
+                it.copy(
+                    phase = ConnectionPhase.ERROR,
+                    transportMode = TransportMode.USB,
+                    lastError = "No USB accessory permission",
+                    statusDetail = null,
+                )
             }
             stopSelf()
             false
@@ -189,7 +203,12 @@ class UsbLinkForegroundService : Service() {
             Log.w(TAG, "startForeground(connectedDevice) not allowed in current app state", e)
             serviceLogger.log("startForeground blocked (USB): ${e.message}")
             ConnectionStateHolder.update {
-                it.copy(phase = ConnectionPhase.ERROR, lastError = "Foreground service start blocked", statusDetail = null)
+                it.copy(
+                    phase = ConnectionPhase.ERROR,
+                    transportMode = TransportMode.USB,
+                    lastError = "Foreground service start blocked",
+                    statusDetail = null,
+                )
             }
             stopSelf()
             false
@@ -209,12 +228,17 @@ class UsbLinkForegroundService : Service() {
         val isNewQrScan = !rawQr.isNullOrBlank()
         // Never reuse a previous car's MAC address when scanning a brand-new QR code.
         val savedName = AppSettings.lastWifiCarName(this)
-        val targetAddress = explicitAddress ?: if (!isNewQrScan && (targetName == null || targetName.equals(savedName, ignoreCase = true))) {
+        val sameSavedCar = targetName == null || targetName.equals(savedName, ignoreCase = true)
+        val targetAddress = explicitAddress ?: if (!isNewQrScan && sameSavedCar) {
             AppSettings.lastWifiCarAddress(this)
         } else {
             null
         }
-        serviceLogger.log("handleStartWifi: targetName='${targetName ?: "*"}' addr='${targetAddress ?: "-"}' sn='${targetSn ?: "-"}' fromQr=$isNewQrScan")
+        val rememberedIp = if (sameSavedCar) AppSettings.lastWifiCarIp(this) else null
+        serviceLogger.log(
+            "handleStartWifi: targetName='${targetName ?: "*"}' addr='${targetAddress ?: "-"}' " +
+                "ip='${rememberedIp ?: "-"}' sn='${targetSn ?: "-"}' fromQr=$isNewQrScan",
+        )
         if (!rawQr.isNullOrBlank()) {
             wifiLogger.log("QR payload: ${dev.aurolink.app.wifi.CarbitQrParser.sanitizeForLog(rawQr)}")
         }
@@ -304,6 +328,7 @@ class UsbLinkForegroundService : Service() {
                 override fun onCarReachable(host: String, localAddress: InetAddress?, carName: String) {
                     if (stopping) return
                     AppSettings.saveLastWifiCar(this@UsbLinkForegroundService, carName, null)
+                    AppSettings.saveLastWifiCarIp(this@UsbLinkForegroundService, carName, host)
                     beginWifiSession(host, localAddress, carName)
                 }
 
@@ -328,9 +353,10 @@ class UsbLinkForegroundService : Service() {
                             statusDetail = null,
                         )
                     }
-                    stopSelfCleanly(resetToDisconnected = false, removeWifiGroup = false)
+                    stopSelfCleanly(resetToDisconnected = false, removeWifiGroup = true)
                 }
             },
+            rememberedIp = rememberedIp,
         )
         wifiConnector = connector
         if (!connector.start()) {
@@ -352,7 +378,7 @@ class UsbLinkForegroundService : Service() {
                     Log.i(TAG, "Wi-Fi session ended: $reason")
                     serviceLogger.log("Wi-Fi session ended: $reason")
                     session = null
-                    stopSelfCleanly(resetToDisconnected = reason == "stopped by user", removeWifiGroup = false)
+                    stopSelfCleanly(resetToDisconnected = reason == "stopped by user", removeWifiGroup = true)
                 }
             },
             wifiTarget = CarSession.WifiTarget(host, localAddress, carName),
@@ -369,7 +395,7 @@ class UsbLinkForegroundService : Service() {
                     statusDetail = null,
                 )
             }
-            stopSelfCleanly(resetToDisconnected = false, removeWifiGroup = false)
+            stopSelfCleanly(resetToDisconnected = false, removeWifiGroup = true)
         }
     }
 
@@ -448,7 +474,14 @@ class UsbLinkForegroundService : Service() {
             s.stop()
             session = null
             val reason = "openAccessory() returned null"
-            ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.ERROR, lastError = reason) }
+            ConnectionStateHolder.update {
+                it.copy(
+                    phase = ConnectionPhase.ERROR,
+                    transportMode = TransportMode.USB,
+                    lastError = reason,
+                    statusDetail = null,
+                )
+            }
             if (ConnectionRecoveryPolicy.shouldReconnect(
                     reason = reason,
                     stopping = stopping,

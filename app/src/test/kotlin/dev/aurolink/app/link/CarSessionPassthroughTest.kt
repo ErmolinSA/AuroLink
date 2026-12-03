@@ -587,6 +587,44 @@ class CarSessionPassthroughTest {
         }
     }
 
+    @Test
+    fun `natural IDR trims stale pull queue backlog without triggering Rule B`() {
+        val session = newSession()
+        val fakeProbe = mock(AaSessionProbe::class.java)
+        `when`(fakeProbe.isAlive).thenReturn(true)
+        `when`(fakeProbe.hasReceivedVideo).thenReturn(true)
+        setField(session, "ownedAaProbe", fakeProbe)
+        mockEncoders().use { encoders ->
+            session.onCaptureConfig(capture(1920, 1080))
+            val stream = FakeStream()
+            session.onDataStreamOpen(stream)
+            setField(session, "waitingForKey", false)
+            setField(session, "pendingRequests", 0)
+
+            val deliver = CarSession::class.java.getDeclaredMethod(
+                "deliverVideoFrame",
+                ByteArray::class.java,
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
+            val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 0x01)
+            val idrFrame = byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte())
+
+            repeat(20) { deliver.invoke(session, pFrame, false, false, true) }
+            deliver.invoke(session, idrFrame, false, true, true)
+
+            val pullQueue = getField(session, "pullQueue") as java.util.ArrayDeque<*>
+            assertEquals("Expected IDR to trim stale backlog down to just the fresh IDR", 1, pullQueue.size)
+            assertEquals(false, getField(session, "discardingUntilKeyframe"))
+
+            shadowOf(Looper.getMainLooper()).idleFor(3_000, TimeUnit.MILLISECONDS)
+            assertEquals("AA_PASSTHROUGH", session.videoSourceModeNameForTest())
+            assertFalse(session.isPassthroughBlacklistedForTest())
+            assertTrue(encoders.constructed().isEmpty())
+        }
+    }
+
     private fun release(session: CarSession) {
         CarSession::class.java.getDeclaredMethod("release").apply { isAccessible = true }.invoke(session)
     }

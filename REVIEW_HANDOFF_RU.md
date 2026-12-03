@@ -1,6 +1,6 @@
-# AuroLink — архивный отчёт внешнего ревью v1.1.0 (актуальная версия: v1.3.4)
+# AuroLink — архивный отчёт внешнего ревью v1.1.0 (актуальная версия: v0.0.1-beta)
 
-> **Примечание:** это исторический документ для раннего локального ревью сборки `1.1.0`. Актуальный репозиторий: `D:\AuroLink` / `https://github.com/ErmolinSA/AuroLink`, пакет `dev.aurolink.app`, версия **`v1.3.4`** (`versionCode = 14`).
+> **Примечание:** это исторический документ для раннего локального ревью сборки `1.1.0`. Актуальный репозиторий: `D:\AuroLink` / `https://github.com/ErmolinSA/AuroLink`, пакет `dev.aurolink.app`, версия **`v0.0.1-beta`** (`versionCode = 15`).
 
 Дата архивного отчёта: **2026-11-27**  
 Рабочее название приложения: **AuroLink** (`applicationId = "dev.caraalink"`, `versionName = "1.1.0"`, `versionCode = 3`, `minSdk = 29`, `targetSdk = 34`, JDK 17).  

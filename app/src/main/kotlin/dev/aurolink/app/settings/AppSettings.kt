@@ -192,10 +192,31 @@ object AppSettings {
     fun lastWifiCarAddress(context: Context): String? =
         prefs(context).getString("wifi_last_car_address", null)?.takeIf { it.isNotBlank() }
 
+    fun lastWifiCarIp(context: Context): String? =
+        prefs(context).getString("wifi_last_car_ip", null)?.takeIf { it.isNotBlank() }
+
     fun saveLastWifiCar(context: Context, name: String?, address: String?) {
-        val editor = prefs(context).edit()
-        if (!name.isNullOrBlank()) editor.putString("wifi_last_car_name", name.trim())
+        val prefs = prefs(context)
+        val trimmedName = name?.trim()?.takeIf { it.isNotEmpty() }
+        val prevName = prefs.getString("wifi_last_car_name", null)?.trim()
+        val editor = prefs.edit()
+        if (trimmedName != null) {
+            if (!prevName.isNullOrEmpty() && !prevName.equals(trimmedName, ignoreCase = true)) {
+                // Switching to a different head unit: clear previous vehicle's MAC and cached IP.
+                editor.remove("wifi_last_car_address")
+                editor.remove("wifi_last_car_ip")
+            }
+            editor.putString("wifi_last_car_name", trimmedName)
+        }
         if (!address.isNullOrBlank()) editor.putString("wifi_last_car_address", address.trim())
+        editor.apply()
+    }
+
+    fun saveLastWifiCarIp(context: Context, carName: String?, ip: String?) {
+        val trimmedIp = ip?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val editor = prefs(context).edit()
+        if (!carName.isNullOrBlank()) editor.putString("wifi_last_car_name", carName.trim())
+        editor.putString("wifi_last_car_ip", trimmedIp)
         editor.apply()
     }
 }

@@ -1330,7 +1330,11 @@ class CarSession(
                         }
                     }
                 } else {
-                    if (pullQueue.size >= MAX_PULL_QUEUE) {
+                    if (isKey && pullQueue.size >= KEYFRAME_TRIM_THRESHOLD) {
+                        PerfStats.mirrorFramesDropped += pullQueue.size
+                        pullQueue.clear()
+                        pullQueue.add(data)
+                    } else if (pullQueue.size >= MAX_PULL_QUEUE) {
                         if (!isKey) {
                             PerfStats.mirrorFramesDropped += pullQueue.size + 1
                             pullQueue.clear()
@@ -1388,6 +1392,7 @@ class CarSession(
     companion object {
         private const val TAG = "CarSession"
         private const val DEFAULT_BITRATE = 3_000_000
+        private const val KEYFRAME_TRIM_THRESHOLD = 12
         private const val MAX_PULL_QUEUE = 90
         private const val ENCODER_STALL_MS = 500L
         private const val MAX_PUSH_BACKLOG = 2 * 1024 * 1024

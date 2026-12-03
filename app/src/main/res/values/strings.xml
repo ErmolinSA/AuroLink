@@ -45,6 +45,9 @@
     <string name="main_ready_connect_action">Connect →</string>
     <string name="main_ready_setup_action">Set up →</string>
     <string name="main_minimize">Minimize to background</string>
+    <string name="main_stop_confirm_title">Disconnect car?</string>
+    <string name="main_stop_confirm_message">The active Android Auto session will be stopped.</string>
+    <string name="main_stop_confirm_action">Disconnect</string>
     <string name="main_choose_car_color">Choose car color</string>
     <string name="car_color_graphite">Graphite</string>
     <string name="car_color_black">Black</string>

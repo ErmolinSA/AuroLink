@@ -23,6 +23,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class DiscoveredWifiPeer(
     val name: String,
@@ -82,15 +83,8 @@ object WifiPeerMatcher {
 
 /**
  * Discovers and connects to a CarbitLink head unit over Wi-Fi Direct (`WifiP2pManager`)
- * and/or mDNS (`_EasyConn._tcp.`).
- *
- * Typical QR flow:
- * 1. User scans CarbitLink QR (`name=Android_2a6d`, `sn=...`, `action=8`).
- * 2. Connector starts P2P discovery + parallel `_EasyConn._tcp.` mDNS discovery and checks
- *    whether a Wi-Fi Direct group is already formed.
- * 3. As soon as peer `Android_2a6d` appears, connects via WPS Push-Button (`groupOwnerIntent = -1`).
- * 4. Once the group forms, resolves the car IP (group owner IP if car is GO, or via mDNS
- *    `_EasyConn._tcp.` if the phone became GO) and notifies [Listener.onCarReachable].
+ * and resolves its IPv4 address via restarted `NsdManager`, direct `p2p*` RFC 6762 mDNS PTR
+ * queries ([P2pMdnsQuerier]), and P2P-bound TCP 10930 probing ([P2pCarIpProber]).
  */
 @SuppressLint("MissingPermission")
 class WifiDirectConnector(
@@ -99,6 +93,12 @@ class WifiDirectConnector(
     private val rememberedAddress: String?,
     private val logger: DiagnosticLogger,
     private val listener: Listener,
+    private val rememberedIp: String? = null,
+    private val p2pManagerOverride: WifiP2pManager? = null,
+    private val nsdManagerOverride: NsdManager? = null,
+    private val localP2pAddressProvider: () -> Inet4Address? = { findP2pIpv4Address() },
+    private val enableActiveP2pProbing: Boolean = true,
+    private val skipPermissionAndWifiChecksForTest: Boolean = false,
 ) {
 
     interface Listener {
@@ -111,12 +111,19 @@ class WifiDirectConnector(
 
     private val appCtx = context.applicationContext ?: context
     private val main = Handler(Looper.getMainLooper())
-    private val manager: WifiP2pManager? = appCtx.getSystemService(WifiP2pManager::class.java)
+    private val manager: WifiP2pManager? = p2pManagerOverride ?: appCtx.getSystemService(WifiP2pManager::class.java)
     private var channel: WifiP2pManager.Channel? = null
-    private val nsd: NsdManager? = appCtx.getSystemService(NsdManager::class.java)
+    private val nsd: NsdManager? = nsdManagerOverride ?: appCtx.getSystemService(NsdManager::class.java)
     private var multicastLock: WifiManager.MulticastLock? = null
 
     private var nsdListener: NsdManager.DiscoveryListener? = null
+    private var p2pMdnsQuerier: P2pMdnsQuerier? = null
+    private var p2pIpProber: P2pCarIpProber? = null
+    private var p2pDiscoveryStarted = false
+    private var p2pDiscoveryLocalHost: String? = null
+    private var groupResetAttempted = false
+    private var staleResetInProgress = false
+
     private val seenDevices = HashMap<String, WifiP2pDevice>()
     private var receiverRegistered = false
     private var scanning = false
@@ -138,6 +145,7 @@ class WifiDirectConnector(
                     }
                 }
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                    if (groupFormed || carReported) return
                     val ch = channel ?: return
                     runCatching { manager?.requestPeers(ch, ::onPeerList) }
                 }
@@ -151,7 +159,7 @@ class WifiDirectConnector(
 
     private val rescanRunnable = object : Runnable {
         override fun run() {
-            if (!scanning || closed || carReported) return
+            if (!scanning || closed || carReported || groupFormed) return
             val ch = channel ?: return
             runCatching {
                 manager?.discoverPeers(ch, loggedAction("discoverPeers"))
@@ -162,25 +170,100 @@ class WifiDirectConnector(
         }
     }
 
+    private val p2pIpRetryRunnable = object : Runnable {
+        override fun run() {
+            if (closed || carReported || !groupFormed) return
+            val localP2p = localP2pAddressProvider()
+            if (localP2p != null) {
+                startActiveP2pIpDiscovery(localP2p)
+            } else {
+                main.postDelayed(this, P2P_IFACE_RETRY_MS)
+            }
+        }
+    }
+
+    private val staleGroupResetRunnable = Runnable {
+        if (closed || carReported || !groupFormed || groupResetAttempted) return@Runnable
+        val ch = channel ?: return@Runnable
+        groupResetAttempted = true
+        staleResetInProgress = true
+        logger.log(
+            "Wi-Fi P2P group formed (local=${p2pDiscoveryLocalHost ?: "-"}) but car did not answer -- removing stale group and reconnecting",
+        )
+        listener.onStatusUpdate("Сброс зависшей Wi-Fi группы и переподключение…")
+        stopActiveP2pIpDiscovery()
+        stopMdnsDiscovery()
+        groupFormed = false
+        p2pDiscoveryStarted = false
+        p2pDiscoveryLocalHost = null
+        connectingAddress = null
+
+        val resumed = AtomicBoolean(false)
+        val resumeDiscovery = object : Runnable {
+            override fun run() {
+                if (!resumed.compareAndSet(false, true)) return
+                staleResetInProgress = false
+                if (closed || carReported) return
+                startMdnsDiscovery()
+                scanning = true
+                main.removeCallbacks(rescanRunnable)
+                rescanRunnable.run()
+                main.removeCallbacks(discoveryTimeoutRunnable)
+                main.postDelayed(discoveryTimeoutRunnable, POST_RESET_TIMEOUT_MS)
+            }
+        }
+        runCatching {
+            manager?.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    logger.log("Wi-Fi removeGroup(stale-reset): ok")
+                    main.postDelayed(resumeDiscovery, STALE_RESET_SETTLE_MS)
+                }
+
+                override fun onFailure(reason: Int) {
+                    logger.log("Wi-Fi removeGroup(stale-reset) failed: reason=$reason")
+                    main.postDelayed(resumeDiscovery, STALE_RESET_SETTLE_MS)
+                }
+            })
+        }.onFailure {
+            logger.log("Wi-Fi removeGroup(stale-reset) threw: ${it.message}")
+            main.postDelayed(resumeDiscovery, STALE_RESET_SETTLE_MS)
+        }
+        // Fallback in case Android never invokes removeGroup's ActionListener.
+        main.postDelayed(resumeDiscovery, STALE_RESET_CALLBACK_FALLBACK_MS)
+    }
+
     private val discoveryTimeoutRunnable = Runnable {
         if (!closed && !carReported) {
             val label = targetName ?: "автомобиль"
-            logger.log("Wi-Fi Direct timeout after ${DISCOVERY_TIMEOUT_MS}ms waiting for '$label' (seen=${seenDevices.size})")
-            listener.onFailed("Не удалось найти $label по Wi-Fi. Убедитесь, что экран CarbitLink открыт и Wi-Fi/геолокация включены.")
+            logger.log(
+                "Wi-Fi Direct timeout after waiting for '$label' " +
+                    "(groupFormed=$groupFormed, connecting=${connectingAddress != null}, seen=${seenDevices.size})",
+            )
+            val reason = when {
+                groupFormed ->
+                    "Wi-Fi группа с $label создана, но магнитола не ответила по сети. Переоткройте экран CarbitLink и попробуйте снова."
+                connectingAddress != null ->
+                    "$label найден, но не удалось установить Wi-Fi Direct соединение. Подтвердите подключение на экране магнитолы или переоткройте CarbitLink."
+                else ->
+                    "Не удалось найти $label по Wi-Fi. Убедитесь, что экран CarbitLink открыт и Wi-Fi/геолокация включены."
+            }
+            listener.onFailed(reason)
         }
     }
 
     fun start(): Boolean {
         if (closed) return false
-        if (!WifiPermissions.hasPermission(appCtx)) {
-            logger.log("Wi-Fi Direct start aborted: missing permission ${WifiPermissions.requiredPermission()}")
-            listener.onFailed("Нет разрешения на поиск устройств по Wi-Fi")
-            return false
-        }
-        if (!WifiPermissions.isWifiEnabled(appCtx)) {
-            logger.log("Wi-Fi Direct start aborted: Wi-Fi is disabled")
-            listener.onFailed("Включите Wi-Fi на телефоне")
-            return false
+        if (!skipPermissionAndWifiChecksForTest) {
+            if (!WifiPermissions.hasPermission(appCtx)) {
+                logger.log("Wi-Fi Direct start aborted: missing permission ${WifiPermissions.requiredPermission()}")
+                listener.onFailed("Нет разрешения на поиск устройств по Wi-Fi")
+                return false
+            }
+            if (!WifiPermissions.isWifiEnabled(appCtx)) {
+                logger.log("Wi-Fi Direct start aborted: Wi-Fi is disabled")
+                listener.onFailed("Включите Wi-Fi на телефоне")
+                return false
+            }
         }
         val mgr = manager
         if (mgr == null) {
@@ -211,7 +294,10 @@ class WifiDirectConnector(
         }
         receiverRegistered = true
 
-        logger.log("Wi-Fi Direct start: targetName='${targetName ?: "*"}' rememberedAddr='${rememberedAddress ?: "-"}'")
+        logger.log(
+            "Wi-Fi Direct start: targetName='${targetName ?: "*"}' " +
+                "rememberedAddr='${rememberedAddress ?: "-"}' rememberedIp='${rememberedIp ?: "-"}'",
+        )
         listener.onStatusUpdate(
             if (!targetName.isNullOrBlank()) "Поиск $targetName по Wi-Fi…" else "Поиск автомобиля по Wi-Fi…",
         )
@@ -231,24 +317,49 @@ class WifiDirectConnector(
         closed = true
         scanning = false
         main.removeCallbacks(rescanRunnable)
+        main.removeCallbacks(p2pIpRetryRunnable)
+        main.removeCallbacks(staleGroupResetRunnable)
         main.removeCallbacks(discoveryTimeoutRunnable)
+        stopActiveP2pIpDiscovery()
         stopMdnsDiscovery()
-        val ch = channel
-        if (removeGroup && ch != null) {
-            runCatching { manager?.removeGroup(ch, loggedAction("removeGroup")) }
-        }
         if (receiverRegistered) {
             receiverRegistered = false
             runCatching { appCtx.unregisterReceiver(receiver) }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            runCatching { ch?.close() }
-        }
+        val ch = channel
         channel = null
+        if (ch == null) return
+        if (removeGroup) {
+            val channelClosed = AtomicBoolean(false)
+            val closeChannel = {
+                if (channelClosed.compareAndSet(false, true) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    runCatching { ch.close() }
+                }
+            }
+            runCatching {
+                manager?.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        logger.log("Wi-Fi removeGroup: ok")
+                        closeChannel()
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        logger.log("Wi-Fi removeGroup failed: reason=$reason")
+                        closeChannel()
+                    }
+                })
+            }.onFailure {
+                logger.log("Wi-Fi removeGroup threw: ${it.message}")
+                closeChannel()
+            }
+            main.postDelayed({ closeChannel() }, REMOVE_GROUP_CLOSE_FALLBACK_MS)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            runCatching { ch.close() }
+        }
     }
 
     private fun onPeerList(list: WifiP2pDeviceList) {
-        if (closed || carReported) return
+        if (closed || carReported || groupFormed) return
         val peers = list.deviceList.mapNotNull { dev ->
             val name = dev.deviceName?.trim().orEmpty()
             if (name.isEmpty()) return@mapNotNull null
@@ -263,6 +374,12 @@ class WifiDirectConnector(
         }
         if (connectingAddress != null) return
         val match = WifiPeerMatcher.selectBestPeer(peers, targetName, rememberedAddress) ?: return
+        if (match.status == WifiP2pDevice.CONNECTED) {
+            logger.log("Wi-Fi peer '${match.name}' is already CONNECTED -- requesting connection info instead of connect()")
+            val ch = channel ?: return
+            runCatching { manager?.requestConnectionInfo(ch, ::onConnectionInfo) }
+            return
+        }
         connectToPeer(match)
     }
 
@@ -292,7 +409,7 @@ class WifiDirectConnector(
                 override fun onFailure(reason: Int) {
                     logger.log("Wi-Fi connect('${peer.name}') failed: reason=$reason")
                     connectingAddress = null
-                    if (!closed && !carReported) {
+                    if (!closed && !carReported && !groupFormed) {
                         scanning = true
                         main.postDelayed(rescanRunnable, 2_000L)
                     }
@@ -309,7 +426,7 @@ class WifiDirectConnector(
         if (info.groupFormed) {
             if (groupFormed && carReported) return
             val ch = channel
-            val needsGroupVerification = !targetName.isNullOrBlank() && connectingAddress == null && ch != null
+            val needsGroupVerification = !groupFormed && !targetName.isNullOrBlank() && connectingAddress == null && ch != null
             if (needsGroupVerification) {
                 // Verify pre-existing P2P group belongs to the scanned target before using it.
                 runCatching {
@@ -321,7 +438,7 @@ class WifiDirectConnector(
                                 "clients=${group?.clientList?.map { it.deviceName }} target='$targetName' matches=$matches",
                         )
                         if (matches) {
-                            proceedWithFormedGroup(info)
+                            proceedWithFormedGroup(info, fromPreExistingGroup = true)
                         } else {
                             logger.log("Wi-Fi ignoring unrelated pre-existing P2P group while waiting for '$targetName'")
                         }
@@ -331,11 +448,24 @@ class WifiDirectConnector(
                 }
                 return
             }
-            proceedWithFormedGroup(info)
+            proceedWithFormedGroup(info, fromPreExistingGroup = false)
         } else if (groupFormed) {
             groupFormed = false
-            logger.log("Wi-Fi Direct group lost")
-            listener.onGroupLost()
+            p2pDiscoveryStarted = false
+            p2pDiscoveryLocalHost = null
+            main.removeCallbacks(p2pIpRetryRunnable)
+            main.removeCallbacks(staleGroupResetRunnable)
+            stopActiveP2pIpDiscovery()
+            if (carReported) {
+                logger.log("Wi-Fi Direct group lost")
+                listener.onGroupLost()
+            } else if (!staleResetInProgress) {
+                logger.log("Wi-Fi Direct group dropped before car became reachable -- resuming discovery")
+                connectingAddress = null
+                scanning = true
+                main.removeCallbacks(rescanRunnable)
+                main.postDelayed(rescanRunnable, 1_500L)
+            }
         }
     }
 
@@ -347,19 +477,103 @@ class WifiDirectConnector(
         return WifiPeerMatcher.nameMatchesTarget(group.networkName, expectedName)
     }
 
-    private fun proceedWithFormedGroup(info: WifiP2pInfo) {
+    private fun proceedWithFormedGroup(info: WifiP2pInfo, fromPreExistingGroup: Boolean) {
         if (closed || carReported) return
-        groupFormed = true
         val ownerHost = info.groupOwnerAddress?.hostAddress
-        val localP2p = findP2pIpv4Address()
-        logger.log("Wi-Fi group formed: isGroupOwner=${info.isGroupOwner} owner=$ownerHost localP2p=${localP2p?.hostAddress}")
+        val localP2p = localP2pAddressProvider()
+        val localHost = localP2p?.hostAddress
+        val alreadyActiveForSameIface = groupFormed && p2pDiscoveryStarted &&
+            (localHost == null || localHost == p2pDiscoveryLocalHost)
+        if (alreadyActiveForSameIface) {
+            return
+        }
+
+        groupFormed = true
+        scanning = false
+        main.removeCallbacks(rescanRunnable)
+        logger.log(
+            "Wi-Fi group formed: isGroupOwner=${info.isGroupOwner} owner=$ownerHost " +
+                "localP2p=$localHost preExisting=$fromPreExistingGroup",
+        )
         if (!info.isGroupOwner && !ownerHost.isNullOrBlank()) {
             reportCarReachable(ownerHost, localP2p, connectedPeerName ?: targetName ?: "CarbitLink")
-        } else {
-            // When the phone owns the P2P group, the car advertises its IP via _EasyConn._tcp mDNS.
-            listener.onStatusUpdate("Поиск IP магнитолы в Wi-Fi группе…")
-            startMdnsDiscovery()
+            return
         }
+
+        // Phone owns the P2P group: restart NsdManager now that p2p-wlan0-0 exists,
+        // and launch active p2p-bound mDNS + TCP 10930 discovery in parallel.
+        p2pDiscoveryStarted = true
+        p2pDiscoveryLocalHost = localHost
+        listener.onStatusUpdate("Поиск IP магнитолы в Wi-Fi группе…")
+        restartMdnsDiscovery()
+        if (localP2p != null) {
+            startActiveP2pIpDiscovery(localP2p)
+        } else {
+            main.removeCallbacks(p2pIpRetryRunnable)
+            main.postDelayed(p2pIpRetryRunnable, P2P_IFACE_RETRY_MS)
+        }
+
+        if (!groupResetAttempted) {
+            val resetDelayMs = if (fromPreExistingGroup) {
+                STALE_PREEXISTING_GROUP_RESET_MS
+            } else {
+                STALE_FORMED_GROUP_RESET_MS
+            }
+            main.removeCallbacks(staleGroupResetRunnable)
+            main.postDelayed(staleGroupResetRunnable, resetDelayMs)
+        }
+    }
+
+    private fun startActiveP2pIpDiscovery(localP2p: Inet4Address) {
+        if (!enableActiveP2pProbing || closed || carReported) return
+        p2pDiscoveryLocalHost = localP2p.hostAddress
+        stopActiveP2pIpDiscovery()
+
+        val carLabel = connectedPeerName ?: targetName ?: "CarbitLink"
+        val querier = P2pMdnsQuerier(
+            localAddress = localP2p,
+            logger = logger,
+            onResolved = { svc ->
+                main.post {
+                    reportCarReachable(
+                        host = svc.host,
+                        localAddress = localP2p,
+                        carName = carLabel,
+                    )
+                }
+            },
+        )
+        p2pMdnsQuerier = querier
+        querier.start()
+
+        val prober = P2pCarIpProber(
+            localAddress = localP2p,
+            preferredHost = rememberedIp,
+            logger = logger,
+            onFound = { host ->
+                main.post {
+                    reportCarReachable(
+                        host = host,
+                        localAddress = localP2p,
+                        carName = carLabel,
+                    )
+                }
+            },
+        )
+        p2pIpProber = prober
+        prober.start()
+    }
+
+    private fun stopActiveP2pIpDiscovery() {
+        p2pMdnsQuerier?.stop()
+        p2pMdnsQuerier = null
+        p2pIpProber?.stop()
+        p2pIpProber = null
+    }
+
+    private fun restartMdnsDiscovery() {
+        stopMdnsDiscovery()
+        startMdnsDiscovery()
     }
 
     private fun startMdnsDiscovery() {
@@ -403,7 +617,7 @@ class WifiDirectConnector(
                                 main.post {
                                     reportCarReachable(
                                         host = host,
-                                        localAddress = findP2pIpv4Address(),
+                                        localAddress = localP2pAddressProvider(),
                                         carName = connectedPeerName ?: expected ?: svcName ?: "CarbitLink",
                                     )
                                 }
@@ -459,7 +673,10 @@ class WifiDirectConnector(
         carReported = true
         scanning = false
         main.removeCallbacks(rescanRunnable)
+        main.removeCallbacks(p2pIpRetryRunnable)
+        main.removeCallbacks(staleGroupResetRunnable)
         main.removeCallbacks(discoveryTimeoutRunnable)
+        stopActiveP2pIpDiscovery()
         stopMdnsDiscovery()
         logger.log("Wi-Fi car reachable: host=$host local=${localAddress?.hostAddress} name='$carName'")
         listener.onCarReachable(host, localAddress, carName)
@@ -474,6 +691,13 @@ class WifiDirectConnector(
         private const val EASYCONN_MDNS_TYPE = "_EasyConn._tcp."
         private const val RESCAN_INTERVAL_MS = 6_000L
         private const val DISCOVERY_TIMEOUT_MS = 45_000L
+        private const val POST_RESET_TIMEOUT_MS = 30_000L
+        private const val P2P_IFACE_RETRY_MS = 500L
+        private const val STALE_PREEXISTING_GROUP_RESET_MS = 8_000L
+        private const val STALE_FORMED_GROUP_RESET_MS = 12_000L
+        private const val STALE_RESET_SETTLE_MS = 1_200L
+        private const val STALE_RESET_CALLBACK_FALLBACK_MS = 2_500L
+        private const val REMOVE_GROUP_CLOSE_FALLBACK_MS = 1_500L
 
         /** Returns the phone's IPv4 address on the Wi-Fi Direct (`p2p*`) interface, if active. */
         fun findP2pIpv4Address(): Inet4Address? = runCatching {

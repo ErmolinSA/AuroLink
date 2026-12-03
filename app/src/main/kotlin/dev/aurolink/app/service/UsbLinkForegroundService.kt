@@ -203,13 +203,20 @@ class UsbLinkForegroundService : Service() {
 
     private fun handleStartWifi(intent: Intent) {
         val targetName = intent.getStringExtra(EXTRA_WIFI_TARGET_NAME)?.trim()?.takeIf { it.isNotEmpty() }
-        val targetAddress = intent.getStringExtra(EXTRA_WIFI_TARGET_ADDRESS)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: AppSettings.lastWifiCarAddress(this)
+        val explicitAddress = intent.getStringExtra(EXTRA_WIFI_TARGET_ADDRESS)?.trim()?.takeIf { it.isNotEmpty() }
         val targetSn = intent.getStringExtra(EXTRA_WIFI_TARGET_SN)?.trim()?.takeIf { it.isNotEmpty() }
         val rawQr = intent.getStringExtra(EXTRA_WIFI_RAW_QR)
-        serviceLogger.log("handleStartWifi: targetName='${targetName ?: "*"}' addr='${targetAddress ?: "-"}' sn='${targetSn ?: "-"}'")
+        val isNewQrScan = !rawQr.isNullOrBlank()
+        // Never reuse a previous car's MAC address when scanning a brand-new QR code.
+        val savedName = AppSettings.lastWifiCarName(this)
+        val targetAddress = explicitAddress ?: if (!isNewQrScan && (targetName == null || targetName.equals(savedName, ignoreCase = true))) {
+            AppSettings.lastWifiCarAddress(this)
+        } else {
+            null
+        }
+        serviceLogger.log("handleStartWifi: targetName='${targetName ?: "*"}' addr='${targetAddress ?: "-"}' sn='${targetSn ?: "-"}' fromQr=$isNewQrScan")
         if (!rawQr.isNullOrBlank()) {
-            wifiLogger.log("QR payload: $rawQr")
+            wifiLogger.log("QR payload: ${dev.aurolink.app.wifi.CarbitQrParser.sanitizeForLog(rawQr)}")
         }
 
         detachStopRunnable?.let { handler.removeCallbacks(it) }
@@ -548,8 +555,9 @@ class UsbLinkForegroundService : Service() {
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.i(TAG, "onTaskRemoved: app swiped away -- stopping session")
+        serviceLogger.log("onTaskRemoved: app swiped away -- stopping session cleanly")
         stopping = true
-        stopSelfCleanly()
+        stopSelfCleanly(resetToDisconnected = true, removeWifiGroup = true)
         super.onTaskRemoved(rootIntent)
     }
 

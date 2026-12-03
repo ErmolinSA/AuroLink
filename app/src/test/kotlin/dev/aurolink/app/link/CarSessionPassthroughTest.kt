@@ -549,7 +549,7 @@ class CarSessionPassthroughTest {
     }
 
     @Test
-    fun `pull queue absorbs a 1-second burst at 60fps without dropping or blacklisting passthrough`() {
+    fun `pull queue overflow while car is paused does not blacklist passthrough until car resumes pulling`() {
         val session = newSession()
         val fakeProbe = mock(AaSessionProbe::class.java)
         `when`(fakeProbe.isAlive).thenReturn(true)
@@ -570,12 +570,20 @@ class CarSessionPassthroughTest {
                 Boolean::class.javaPrimitiveType,
             ).apply { isAccessible = true }
             val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 0x01)
-            repeat(60) { deliver.invoke(session, pFrame, false, false, true) }
+            // Exceed MAX_PULL_QUEUE (90) while car is paused (pendingRequests == 0)
+            repeat(120) { deliver.invoke(session, pFrame, false, false, true) }
 
             shadowOf(Looper.getMainLooper()).idleFor(3_000, TimeUnit.MILLISECONDS)
 
             assertEquals("AA_PASSTHROUGH", session.videoSourceModeNameForTest())
-            assertTrue("Expected zero encoder fallback allocations", encoders.constructed().isEmpty())
+            assertFalse(session.isPassthroughBlacklistedForTest())
+            assertTrue("Expected zero encoder fallback allocations while paused", encoders.constructed().isEmpty())
+
+            // When car resumes pulling without an IDR arriving for >2.5s, Rule B engages safely
+            session.onFrameRequested(stream)
+            shadowOf(Looper.getMainLooper()).idleFor(3_000, TimeUnit.MILLISECONDS)
+            assertEquals("ENCODER", session.videoSourceModeNameForTest())
+            assertTrue(session.isPassthroughBlacklistedForTest())
         }
     }
 

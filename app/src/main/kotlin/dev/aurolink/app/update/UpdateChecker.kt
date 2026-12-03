@@ -204,10 +204,12 @@ object UpdateChecker {
         notify(context.applicationContext, info)
         val activity = context as? android.app.Activity ?: return
         if (activity.isFinishing || activity.isDestroyed) return
-        val targetUrl = info.htmlUrl.takeIf { isSafeHttpsUrl(it) } ?: return
+        val hasApk = isSafeHttpsUrl(info.apkUrl)
+        val targetUrl = (if (hasApk) info.apkUrl else info.htmlUrl)?.takeIf { isSafeHttpsUrl(it) } ?: return
+        val messageRes = if (hasApk) R.string.update_open_release_prompt else R.string.update_no_apk
         AlertDialog.Builder(activity)
             .setTitle(info.title)
-            .setMessage(activity.getString(R.string.update_no_apk))
+            .setMessage(activity.getString(messageRes))
             .setPositiveButton(R.string.update_download) { _, _ ->
                 openPage(activity, targetUrl)
             }

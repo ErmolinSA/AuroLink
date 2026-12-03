@@ -4,11 +4,14 @@ import dev.aurolink.app.diagnostics.DiagnosticLogger
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.net.BindException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * CarbitLink Wi-Fi init handshake (`ECP_PXC_MDNS_RESPOND`) on head-unit TCP port 10930.
@@ -23,6 +26,31 @@ object CarHello {
     const val ANSWER = 0x70000011
     const val CARBITLINK_PACKAGE = "net.easyconn.carman.wws"
     private const val MAX_REPLY_BYTES = 64 * 1024
+
+    /** Thread-safe cancellation handle that immediately closes any in-flight TCP socket. */
+    class CancelHandle {
+        private val cancelledFlag = AtomicBoolean(false)
+        private val activeSocket = AtomicReference<Socket?>(null)
+
+        val isCancelled: Boolean
+            get() = cancelledFlag.get()
+
+        internal fun track(socket: Socket) {
+            activeSocket.set(socket)
+            if (cancelledFlag.get()) {
+                runCatching { socket.close() }
+            }
+        }
+
+        internal fun untrack(socket: Socket) {
+            activeSocket.compareAndSet(socket, null)
+        }
+
+        fun cancel() {
+            cancelledFlag.set(true)
+            activeSocket.getAndSet(null)?.let { runCatching { it.close() } }
+        }
+    }
 
     fun packet(packageName: String = CARBITLINK_PACKAGE): ByteArray {
         val safePkg = packageName.replace("\"", "")
@@ -53,7 +81,7 @@ object CarHello {
     /**
      * Sends the CarbitLink hello to [host]:[port] (binding to [localAddress] when available so
      * Android routes via the Wi-Fi Direct interface rather than cellular). Retries connect
-     * failures up to [maxAttempts] times and stops early if [isCancelled] or [hasCarConnected].
+     * failures up to [maxAttempts] times and stops early if cancelled or [hasCarConnected].
      */
     fun send(
         host: String,
@@ -65,16 +93,18 @@ object CarHello {
         retryDelayMs: Long = 1_000L,
         connectTimeoutMs: Int = 3_000,
         readTimeoutMs: Int = 5_000,
+        cancelHandle: CancelHandle? = null,
         isCancelled: () -> Boolean = { false },
         hasCarConnected: () -> Boolean = { false },
     ): Boolean {
         val payload = packet(packageName)
+        val stopped = { isCancelled() || cancelHandle?.isCancelled == true }
         repeat(maxAttempts) { index ->
-            if (isCancelled() || hasCarConnected()) return hasCarConnected()
+            if (stopped() || hasCarConnected()) return hasCarConnected()
             val attempt = index + 1
-            val socket = connectSocket(host, port, localAddress, connectTimeoutMs, logger, attempt)
+            val socket = connectSocket(host, port, localAddress, connectTimeoutMs, logger, attempt, cancelHandle)
             if (socket == null) {
-                if (attempt < maxAttempts && !isCancelled() && !hasCarConnected()) {
+                if (attempt < maxAttempts && !stopped() && !hasCarConnected()) {
                     try {
                         Thread.sleep(retryDelayMs)
                     } catch (_: InterruptedException) {
@@ -83,28 +113,32 @@ object CarHello {
                 }
                 return@repeat
             }
-            return socket.use { s ->
-                try {
-                    s.soTimeout = readTimeoutMs
-                    s.tcpNoDelay = true
-                    s.getOutputStream().write(payload)
-                    s.getOutputStream().flush()
-                    logger?.log("CarHello TX -> $host:$port (attempt $attempt, ${payload.size}B)")
-                    val reply = readReply(s.getInputStream())
-                    if (reply == null) {
-                        logger?.log("CarHello RX EOF from $host:$port")
+            return try {
+                socket.use { s ->
+                    try {
+                        s.soTimeout = readTimeoutMs
+                        s.tcpNoDelay = true
+                        s.getOutputStream().write(payload)
+                        s.getOutputStream().flush()
+                        logger?.log("CarHello TX -> $host:$port (attempt $attempt, ${payload.size}B)")
+                        val reply = readReply(s.getInputStream())
+                        if (reply == null) {
+                            logger?.log("CarHello RX EOF from $host:$port")
+                            false
+                        } else {
+                            val preview = String(reply.body, Charsets.UTF_8)
+                                .replace(Regex("\\s+"), " ")
+                                .take(200)
+                            logger?.log("CarHello RX cmd=0x${"%08X".format(reply.command)} total=${reply.totalLen} body='$preview'")
+                            reply.command == ANSWER
+                        }
+                    } catch (e: IOException) {
+                        logger?.log("CarHello I/O error with $host:$port: ${e.message}")
                         false
-                    } else {
-                        val preview = String(reply.body, Charsets.UTF_8)
-                            .replace(Regex("\\s+"), " ")
-                            .take(200)
-                        logger?.log("CarHello RX cmd=0x${"%08X".format(reply.command)} total=${reply.totalLen} body='$preview'")
-                        reply.command == ANSWER
                     }
-                } catch (e: IOException) {
-                    logger?.log("CarHello I/O error with $host:$port: ${e.message}")
-                    false
                 }
+            } finally {
+                cancelHandle?.untrack(socket)
             }
         }
         return hasCarConnected()
@@ -117,27 +151,55 @@ object CarHello {
         timeoutMs: Int,
         logger: DiagnosticLogger?,
         attempt: Int,
+        cancelHandle: CancelHandle?,
     ): Socket? {
         if (localAddress != null) {
             val bound = Socket()
+            cancelHandle?.track(bound)
             try {
                 bound.bind(InetSocketAddress(localAddress, 0))
-                bound.connect(InetSocketAddress(host, port), timeoutMs)
-                return bound
+            } catch (e: BindException) {
+                cancelHandle?.untrack(bound)
+                runCatching { bound.close() }
+                logger?.log("CarHello local bind ${localAddress.hostAddress} failed (falling back to unbound): ${e.message}")
+                return connectUnbound(host, port, timeoutMs, logger, attempt, cancelHandle)
             } catch (e: IOException) {
+                cancelHandle?.untrack(bound)
+                runCatching { bound.close() }
+                logger?.log("CarHello bind error on ${localAddress.hostAddress}: ${e.message}")
+                return null
+            }
+            return try {
+                bound.connect(InetSocketAddress(host, port), timeoutMs)
+                bound
+            } catch (e: IOException) {
+                cancelHandle?.untrack(bound)
                 runCatching { bound.close() }
                 logger?.log("CarHello connect attempt $attempt via ${localAddress.hostAddress} -> $host:$port failed: ${e.message}")
+                // Do NOT fall back to unbound default network (cellular/LAN) on connect failure.
+                null
             }
         }
+        return connectUnbound(host, port, timeoutMs, logger, attempt, cancelHandle)
+    }
+
+    private fun connectUnbound(
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+        logger: DiagnosticLogger?,
+        attempt: Int,
+        cancelHandle: CancelHandle?,
+    ): Socket? {
         val unbound = Socket()
+        cancelHandle?.track(unbound)
         return try {
             unbound.connect(InetSocketAddress(host, port), timeoutMs)
             unbound
         } catch (e: IOException) {
+            cancelHandle?.untrack(unbound)
             runCatching { unbound.close() }
-            if (localAddress == null) {
-                logger?.log("CarHello connect attempt $attempt -> $host:$port failed: ${e.message}")
-            }
+            logger?.log("CarHello connect attempt $attempt -> $host:$port failed: ${e.message}")
             null
         }
     }

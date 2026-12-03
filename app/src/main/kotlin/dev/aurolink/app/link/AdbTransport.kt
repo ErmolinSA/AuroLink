@@ -1,6 +1,8 @@
 package dev.aurolink.app.link
 
+import android.os.SystemClock
 import android.util.Log
+import dev.aurolink.app.connection.ConnectionStateHolder
 import dev.aurolink.app.diagnostics.DiagnosticLogger
 import dev.aurolink.app.usb.UsbAccessoryConnection
 import java.io.IOException
@@ -10,6 +12,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Device side of the ADB-over-AOA link the head unit speaks. Wire behaviour
@@ -133,8 +136,21 @@ class AdbTransport(
     private val streams = ConcurrentHashMap<Int, Stream>()
     private val nextLocalId = AtomicInteger(1)
     private val writeLock = Any()
+    private val totalBytesRead = AtomicLong(0)
+    private val totalBytesWritten = AtomicLong(0)
+    private val lastBytesPublishMs = AtomicLong(0)
     @Volatile private var maxData = 4096
     @Volatile private var readThread: Thread? = null
+
+    private fun publishByteCountersIfDue(force: Boolean = false) {
+        val now = runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.currentTimeMillis() }
+        val prev = lastBytesPublishMs.get()
+        if (!force && now - prev < 1_000L) return
+        if (!lastBytesPublishMs.compareAndSet(prev, now)) return
+        val rx = totalBytesRead.get()
+        val tx = totalBytesWritten.get()
+        ConnectionStateHolder.update { it.copy(bytesRead = rx, bytesWritten = tx) }
+    }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -192,6 +208,7 @@ class AdbTransport(
         openStreams.forEach { it.closedByRemote() }
         conn.close()
         readThread?.interrupt()
+        publishByteCountersIfDue(force = true)
         logger.log("Transport stopped: $reason")
         onClosed(reason)
     }
@@ -244,6 +261,8 @@ class AdbTransport(
                 val n = conn.input.read(buffer)
                 if (n < 0) break
                 if (n == 0) continue
+                totalBytesRead.addAndGet(n.toLong())
+                publishByteCountersIfDue()
                 pending += buffer.copyOfRange(0, n)
                 while (true) {
                     var offset = 0
@@ -344,7 +363,9 @@ class AdbTransport(
                 conn.output.write(header)
                 if (payload.isNotEmpty()) conn.output.write(payload)
                 conn.output.flush()
+                totalBytesWritten.addAndGet((header.size + payload.size).toLong())
             }
+            publishByteCountersIfDue()
         } catch (e: IOException) {
             if (!running.get()) return
             logger.log("write failed: ${e.message}")

@@ -373,7 +373,7 @@ class MainActivity : Activity() {
             targetName = parsed.deviceName,
             targetAddress = null,
             targetSn = parsed.sessionSn,
-            rawQr = parsed.rawValue,
+            rawQr = CarbitQrParser.sanitizeForLog(parsed.rawValue),
         )
     }
 

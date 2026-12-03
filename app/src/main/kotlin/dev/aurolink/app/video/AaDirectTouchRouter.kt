@@ -148,7 +148,7 @@ class AaDirectTouchRouter(
 
     fun onTouch(action: Int, carX: Int, carY: Int, slot: Int = 0) {
         var sendPointers: List<Triple<Int, Int, Int>>? = null
-        var releaseStalePointers: List<Triple<Int, Int, Int>>? = null
+        var releaseEvents: List<Triple<List<Triple<Int, Int, Int>>, Int, Int>>? = null
         var sendActionIndex = 0
         var sendAction = -1
         var triggerEscape = false
@@ -187,7 +187,7 @@ class AaDirectTouchRouter(
                     MotionEvent.ACTION_DOWN -> {
                         if (slot == 0 && activePointers.isNotEmpty() && 0 !in activePointers) {
                             cancelEscapeTimerLocked()
-                            releaseStalePointers = snapshotPointersLocked(activePointers.keys.first()).first
+                            releaseEvents = buildReleaseSequenceLocked()
                             activePointers.clear()
                             touchSlop.reset()
                         }
@@ -260,10 +260,7 @@ class AaDirectTouchRouter(
                     MotionEvent.ACTION_CANCEL -> {
                         cancelEscapeTimerLocked()
                         if (activePointers.isNotEmpty()) {
-                            val (rawPointers, idx) = snapshotPointersLocked(slot)
-                            sendAction = 1
-                            sendActionIndex = idx
-                            sendPointers = rawPointers
+                            releaseEvents = buildReleaseSequenceLocked()
                         }
                         activePointers.clear()
                         touchSlop.reset()
@@ -278,11 +275,36 @@ class AaDirectTouchRouter(
             onEscapeToHome()
             return
         }
-        releaseStalePointers?.let { onSendTouch(it, 0, 1) }
+        releaseEvents?.forEach { (pts, idx, act) -> onSendTouch(pts, idx, act) }
         val pointers = sendPointers
         if (pointers != null && sendAction >= 0) {
             onSendTouch(pointers, sendActionIndex, sendAction)
         }
+    }
+
+    /**
+     * Releases all active pointers sequentially (`ACTION_POINTER_UP` = 6 for each secondary finger,
+     * then final `ACTION_UP` = 1 for the last finger) so Gearhead never retains stuck pinch/scroll slots.
+     */
+    private fun buildReleaseSequenceLocked(): List<Triple<List<Triple<Int, Int, Int>>, Int, Int>> {
+        val remaining = LinkedHashMap(activePointers)
+        val events = ArrayList<Triple<List<Triple<Int, Int, Int>>, Int, Int>>(remaining.size)
+        while (remaining.isNotEmpty()) {
+            val keys = remaining.keys.toList()
+            val slotToRelease = keys.last()
+            val list = ArrayList<Triple<Int, Int, Int>>(remaining.size)
+            var releaseIdx = 0
+            var i = 0
+            for ((slotId, pos) in remaining) {
+                list += Triple(pos.first, pos.second, slotId)
+                if (slotId == slotToRelease) releaseIdx = i
+                i++
+            }
+            val act = if (remaining.size > 1) 6 else 1
+            events += Triple(list, releaseIdx, act)
+            remaining.remove(slotToRelease)
+        }
+        return events
     }
 
     private fun snapshotPointersLocked(triggerSlot: Int): Pair<List<Triple<Int, Int, Int>>, Int> {

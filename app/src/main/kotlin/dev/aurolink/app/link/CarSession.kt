@@ -75,6 +75,7 @@ class CarSession(
     private val logger = DiagnosticLogger(context, "car-session")
     private var transport: CarTransport? = null
     @Volatile private var wifiHelloThread: Thread? = null
+    @Volatile private var wifiHelloCancel: CarHello.CancelHandle? = null
     private var config: CaptureConfig? = null
     private var lastBitRate: Int = -1
     private var encoder: VideoEncoder? = null
@@ -271,11 +272,14 @@ class CarSession(
             return false
         }
         transport = sock
+        val cancelHandle = CarHello.CancelHandle()
+        wifiHelloCancel = cancelHandle
         wifiHelloThread = Thread({
             val helloOk = CarHello.send(
                 host = target.host,
                 localAddress = target.localAddress,
                 logger = logger,
+                cancelHandle = cancelHandle,
                 isCancelled = { released },
                 hasCarConnected = { sock.acceptedConnections > 0 },
             )
@@ -331,17 +335,21 @@ class CarSession(
 
     private fun handleTransportClosed(reason: String) {
         Log.i(TAG, "transport closed: $reason")
-        val breakerAction = PassthroughCircuitBreaker.recordDisconnect(
-            context = context,
-            passthroughStartedAtMs = passthroughFirstFrameAtMs,
-            nowMs = SystemClock.elapsedRealtime(),
-            reason = reason,
-        )
-        if (breakerAction == PassthroughCircuitBreaker.Action.AUTO_DISABLED_PASSTHROUGH) {
-            logger.log("Head unit protection tripped: auto-disabled aa_direct_h264 after repeated quick drops")
-            notifyPassthroughAutoDisabled()
-        } else if (breakerAction == PassthroughCircuitBreaker.Action.SKIP_NEXT_RECONNECT) {
-            logger.log("Head unit protection: quick drop in AA_PASSTHROUGH -- next reconnect will use safe ENCODER")
+        // PassthroughCircuitBreaker protects USB head-unit decoders from crash loops;
+        // transient Wi-Fi network drops must never disable Direct H.264 globally.
+        if (wifiTarget == null) {
+            val breakerAction = PassthroughCircuitBreaker.recordDisconnect(
+                context = context,
+                passthroughStartedAtMs = passthroughFirstFrameAtMs,
+                nowMs = SystemClock.elapsedRealtime(),
+                reason = reason,
+            )
+            if (breakerAction == PassthroughCircuitBreaker.Action.AUTO_DISABLED_PASSTHROUGH) {
+                logger.log("Head unit protection tripped: auto-disabled aa_direct_h264 after repeated quick drops")
+                notifyPassthroughAutoDisabled()
+            } else if (breakerAction == PassthroughCircuitBreaker.Action.SKIP_NEXT_RECONNECT) {
+                logger.log("Head unit protection: quick drop in AA_PASSTHROUGH -- next reconnect will use safe ENCODER")
+            }
         }
         release()
         val phase = if (reason == "stopped by user") ConnectionPhase.DISCONNECTED else ConnectionPhase.ERROR
@@ -415,6 +423,8 @@ class CarSession(
         aaDecoder = null
         weatherThread?.interrupt()
         weatherThread = null
+        wifiHelloCancel?.cancel()
+        wifiHelloCancel = null
         wifiHelloThread?.interrupt()
         wifiHelloThread = null
         Handler(Looper.getMainLooper()).post { features.stop() }
@@ -1115,6 +1125,7 @@ class CarSession(
     override fun onFrameRequested(stream: MirrorStream) {
         val logCount: Long
         val queuedNow: Int
+        var armRuleBOnResume = false
         synchronized(frameLock) {
             frameRequests++
             logCount = frameRequests
@@ -1127,20 +1138,26 @@ class CarSession(
                     // Rule A: never inject stale IDRs during static-screen silence in AA_PASSTHROUGH.
                     if (videoSourceMode == VideoSourceMode.ENCODER) {
                         watchdog.postDelayed(starvationRunnable, ENCODER_STALL_MS)
+                    } else if (waitingForKey || discardingUntilKeyframe) {
+                        // Car resumed requesting frames while we still need a fresh IDR after an overflow/reset.
+                        armRuleBOnResume = true
                     }
                 }
                 pendingRequests++
-                return@synchronized
-            }
-            if (!sendFrameLocked(stream, next)) {
-                if (videoSourceMode == VideoSourceMode.AA_PASSTHROUGH) {
-                    aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
-                    aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
-                } else {
-                    encoder?.requestKeyFrame()
+            } else {
+                if (!sendFrameLocked(stream, next)) {
+                    if (videoSourceMode == VideoSourceMode.AA_PASSTHROUGH) {
+                        armRuleBOnResume = true
+                    } else {
+                        encoder?.requestKeyFrame()
+                    }
                 }
             }
             Unit
+        }
+        if (armRuleBOnResume) {
+            aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
+            aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
         }
         if (logCount <= 3 || logCount % 100 == 0L) logger.log("frame request #$logCount (queued=$queuedNow)")
     }
@@ -1185,7 +1202,12 @@ class CarSession(
                     lastStarvationRepeat = repeat
                     discardingUntilKeyframe = true
                     repeatsSent++
+                } else if (pendingRequests > 0) {
+                    // Keep nudging a stalled encoder until a fresh IDR arrives or requests clear.
+                    oldestPendingAtMs = SystemClock.elapsedRealtime()
+                    watchdog.postDelayed(this, ENCODER_STALL_MS)
                 }
+                Unit
             }
         }
     }
@@ -1313,7 +1335,10 @@ class CarSession(
                             PerfStats.mirrorFramesDropped += pullQueue.size + 1
                             pullQueue.clear()
                             discardingUntilKeyframe = true
-                            if (!isPassthrough) encoder?.requestKeyFrame() else armRuleB = true
+                            // Do NOT arm Rule B while pendingRequests == 0 (car paused pulling frames,
+                            // e.g. reverse camera/home menu). onFrameRequested() arms Rule B if the car
+                            // resumes pulling before a natural IDR arrives.
+                            if (!isPassthrough) encoder?.requestKeyFrame()
                         } else {
                             PerfStats.mirrorFramesDropped += pullQueue.size
                             pullQueue.clear()

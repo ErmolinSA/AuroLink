@@ -85,7 +85,7 @@ class SettingsActivity : AppCompatActivity() {
         container.addView(header)
 
         val fragmentHost = FrameLayout(this).apply {
-            id = View.generateViewId()
+            id = R.id.settings_fragment_container
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         container.addView(fragmentHost)

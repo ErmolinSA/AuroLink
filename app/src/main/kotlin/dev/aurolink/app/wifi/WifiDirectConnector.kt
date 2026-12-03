@@ -7,10 +7,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pDeviceList
+import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
@@ -43,10 +45,11 @@ object WifiPeerMatcher {
         val normalizedTarget = targetName?.trim()?.takeIf { it.isNotEmpty() }
         if (normalizedTarget != null) {
             peers.firstOrNull { it.name.equals(normalizedTarget, ignoreCase = true) }?.let { return it }
-            peers.firstOrNull {
-                it.name.contains(normalizedTarget, ignoreCase = true) ||
-                    normalizedTarget.contains(it.name, ignoreCase = true)
-            }?.let { return it }
+            // Allow DIRECT-XX-<targetName> prefixes, but never match a short unrelated peer
+            // like "Android" against a specific target like "Android_2a6d".
+            if (normalizedTarget.length >= 4) {
+                peers.firstOrNull { it.name.contains(normalizedTarget, ignoreCase = true) }?.let { return it }
+            }
         }
         val normalizedAddr = rememberedAddress?.trim()?.takeIf { it.isNotEmpty() }
         if (normalizedAddr != null) {
@@ -59,6 +62,13 @@ object WifiPeerMatcher {
             if (carTypes.size == 1) return carTypes.first()
         }
         return null
+    }
+
+    internal fun nameMatchesTarget(candidateName: String?, targetName: String?): Boolean {
+        val target = targetName?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        val candidate = candidateName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (candidate.equals(target, ignoreCase = true)) return true
+        return target.length >= 4 && candidate.contains(target, ignoreCase = true)
     }
 
     internal fun looksLikeCarbitHeadUnit(name: String): Boolean {
@@ -104,6 +114,7 @@ class WifiDirectConnector(
     private val manager: WifiP2pManager? = appCtx.getSystemService(WifiP2pManager::class.java)
     private var channel: WifiP2pManager.Channel? = null
     private val nsd: NsdManager? = appCtx.getSystemService(NsdManager::class.java)
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     private var nsdListener: NsdManager.DiscoveryListener? = null
     private val seenDevices = HashMap<String, WifiP2pDevice>()
@@ -297,17 +308,30 @@ class WifiDirectConnector(
         if (closed) return
         if (info.groupFormed) {
             if (groupFormed && carReported) return
-            groupFormed = true
-            val ownerHost = info.groupOwnerAddress?.hostAddress
-            val localP2p = findP2pIpv4Address()
-            logger.log("Wi-Fi group formed: isGroupOwner=${info.isGroupOwner} owner=$ownerHost localP2p=${localP2p?.hostAddress}")
-            if (!info.isGroupOwner && !ownerHost.isNullOrBlank()) {
-                reportCarReachable(ownerHost, localP2p, connectedPeerName ?: targetName ?: "CarbitLink")
-            } else {
-                // When the phone owns the P2P group, the car advertises its IP via _EasyConn._tcp mDNS.
-                listener.onStatusUpdate("Поиск IP магнитолы в Wi-Fi группе…")
-                startMdnsDiscovery()
+            val ch = channel
+            val needsGroupVerification = !targetName.isNullOrBlank() && connectingAddress == null && ch != null
+            if (needsGroupVerification) {
+                // Verify pre-existing P2P group belongs to the scanned target before using it.
+                runCatching {
+                    manager?.requestGroupInfo(ch) { group: WifiP2pGroup? ->
+                        if (closed || carReported) return@requestGroupInfo
+                        val matches = groupMatchesTarget(group, targetName)
+                        logger.log(
+                            "Wi-Fi pre-existing group check: owner='${group?.owner?.deviceName}' " +
+                                "clients=${group?.clientList?.map { it.deviceName }} target='$targetName' matches=$matches",
+                        )
+                        if (matches) {
+                            proceedWithFormedGroup(info)
+                        } else {
+                            logger.log("Wi-Fi ignoring unrelated pre-existing P2P group while waiting for '$targetName'")
+                        }
+                    }
+                }.onFailure {
+                    logger.log("Wi-Fi requestGroupInfo failed: ${it.message}")
+                }
+                return
             }
+            proceedWithFormedGroup(info)
         } else if (groupFormed) {
             groupFormed = false
             logger.log("Wi-Fi Direct group lost")
@@ -315,9 +339,33 @@ class WifiDirectConnector(
         }
     }
 
+    private fun groupMatchesTarget(group: WifiP2pGroup?, expectedName: String?): Boolean {
+        if (expectedName.isNullOrBlank()) return true
+        if (group == null) return false
+        if (WifiPeerMatcher.nameMatchesTarget(group.owner?.deviceName, expectedName)) return true
+        if (group.clientList?.any { WifiPeerMatcher.nameMatchesTarget(it.deviceName, expectedName) } == true) return true
+        return WifiPeerMatcher.nameMatchesTarget(group.networkName, expectedName)
+    }
+
+    private fun proceedWithFormedGroup(info: WifiP2pInfo) {
+        if (closed || carReported) return
+        groupFormed = true
+        val ownerHost = info.groupOwnerAddress?.hostAddress
+        val localP2p = findP2pIpv4Address()
+        logger.log("Wi-Fi group formed: isGroupOwner=${info.isGroupOwner} owner=$ownerHost localP2p=${localP2p?.hostAddress}")
+        if (!info.isGroupOwner && !ownerHost.isNullOrBlank()) {
+            reportCarReachable(ownerHost, localP2p, connectedPeerName ?: targetName ?: "CarbitLink")
+        } else {
+            // When the phone owns the P2P group, the car advertises its IP via _EasyConn._tcp mDNS.
+            listener.onStatusUpdate("Поиск IP магнитолы в Wi-Fi группе…")
+            startMdnsDiscovery()
+        }
+    }
+
     private fun startMdnsDiscovery() {
         if (nsdListener != null || closed) return
         val nsdManager = nsd ?: return
+        acquireMulticastLock()
         val l = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(serviceType: String) {
                 logger.log("mDNS discovery started: $serviceType")
@@ -328,6 +376,7 @@ class WifiDirectConnector(
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 logger.log("mDNS start failed: code=$errorCode")
                 nsdListener = null
+                releaseMulticastLock()
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
@@ -350,12 +399,7 @@ class WifiDirectConnector(
                         logger.log("mDNS resolved: '$svcName' -> $host:${info.port}")
                         if (!closed && !carReported) {
                             val expected = targetName?.trim()?.takeIf { it.isNotEmpty() }
-                            // If a target name was scanned and multiple devices exist on a shared LAN,
-                            // still accept when P2P group is formed or name matches.
-                            if (groupFormed || expected == null || svcName == null ||
-                                svcName.contains(expected, ignoreCase = true) ||
-                                expected.contains(svcName, ignoreCase = true)
-                            ) {
+                            if (groupFormed || expected == null || WifiPeerMatcher.nameMatchesTarget(svcName, expected)) {
                                 main.post {
                                     reportCarReachable(
                                         host = host,
@@ -375,13 +419,39 @@ class WifiDirectConnector(
         }.onFailure {
             logger.log("mDNS discoverServices threw: ${it.message}")
             nsdListener = null
+            releaseMulticastLock()
         }
     }
 
     private fun stopMdnsDiscovery() {
-        val l = nsdListener ?: return
+        val l = nsdListener
         nsdListener = null
-        runCatching { nsd?.stopServiceDiscovery(l) }
+        if (l != null) {
+            runCatching { nsd?.stopServiceDiscovery(l) }
+        }
+        releaseMulticastLock()
+    }
+
+    private fun acquireMulticastLock() {
+        if (multicastLock?.isHeld == true) return
+        runCatching {
+            val wm = appCtx.getSystemService(WifiManager::class.java) ?: return
+            val lock = wm.createMulticastLock("aurolink:mdns").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            multicastLock = lock
+            logger.log("mDNS MulticastLock acquired")
+        }.onFailure {
+            logger.log("mDNS MulticastLock unavailable: ${it.message}")
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        multicastLock?.let { lock ->
+            runCatching { if (lock.isHeld) lock.release() }
+        }
+        multicastLock = null
     }
 
     private fun reportCarReachable(host: String, localAddress: InetAddress?, carName: String) {

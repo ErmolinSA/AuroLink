@@ -80,4 +80,44 @@ class CarHelloTest {
             ),
         )
     }
+
+    @Test
+    fun `cancelHandle closes in-flight socket immediately without waiting for read timeout`() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val accepted = java.util.concurrent.CountDownLatch(1)
+            val serverThread = Thread {
+                runCatching {
+                    server.accept().use { s ->
+                        accepted.countDown()
+                        // Hold connection open silently without replying
+                        s.getInputStream().read(ByteArray(256))
+                        Thread.sleep(5_000)
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val handle = CarHello.CancelHandle()
+            val startMs = System.currentTimeMillis()
+            val killer = Thread {
+                accepted.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                Thread.sleep(80)
+                handle.cancel()
+            }.apply { isDaemon = true; start() }
+
+            val ok = CarHello.send(
+                host = "127.0.0.1",
+                localAddress = null,
+                port = server.localPort,
+                maxAttempts = 1,
+                readTimeoutMs = 5_000,
+                cancelHandle = handle,
+            )
+            val elapsedMs = System.currentTimeMillis() - startMs
+            killer.join(1_000)
+            serverThread.interrupt()
+
+            assertFalse(ok)
+            assertTrue("Expected cancel to abort well before 5s timeout, took ${elapsedMs}ms", elapsedMs < 1_500L)
+        }
+    }
 }

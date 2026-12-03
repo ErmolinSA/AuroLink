@@ -60,8 +60,10 @@ jobs:
       # owner-published step. `contents: write` (workflow-level permissions
       # above) covers `pull_request` here too since this repo has no
       # outside forks to worry about restricting.
+      # Rolling pre-release: only pushes to main update the shared "dev" tag so
+      # unreviewed / older PR commits can never overwrite dev builds.
       - name: Publish rolling dev pre-release
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: dev

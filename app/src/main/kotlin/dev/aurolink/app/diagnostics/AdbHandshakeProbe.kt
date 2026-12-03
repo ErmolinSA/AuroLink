@@ -55,8 +55,16 @@ class AdbHandshakeProbe(private val context: Context) {
         }
 
         readThread = Thread({
-            sendZeroKick(conn)
-            readLoop(conn)
+            try {
+                sendZeroKick(conn)
+                readLoop(conn)
+            } finally {
+                runCatching { conn.close() }
+                if (connection === conn) connection = null
+                if (running.compareAndSet(true, false)) {
+                    ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.DISCONNECTED) }
+                }
+            }
         }, "AdbHandshakeProbe").also { it.start() }
     }
 
@@ -252,7 +260,8 @@ class AdbHandshakeProbe(private val context: Context) {
         val dataCheck = bb.int
         val magic = bb.int
         if (magic != command xor -1) return null
-        if (dataLength < 0 || bytes.size < 24 + dataLength) return null
+        if (dataLength < 0 || dataLength > MAX_ADB_PAYLOAD) return null
+        if (bytes.size - 24 < dataLength) return null
         val payload = bytes.copyOfRange(24, 24 + dataLength)
         return AdbMessage(command, arg0, arg1, dataLength, dataCheck, payload) to (24 + dataLength)
     }
@@ -290,6 +299,7 @@ class AdbHandshakeProbe(private val context: Context) {
         }
 
         private const val TAG = "AdbHandshakeProbe"
+        private const val MAX_ADB_PAYLOAD = 2 * 1024 * 1024
         private const val VERSION = 0x01000000
         private const val VERSION_SKIP_CHECKSUM = 0x01000001
         private const val LOCAL_STREAM_ID = 1

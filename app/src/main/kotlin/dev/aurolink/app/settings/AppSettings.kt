@@ -117,6 +117,10 @@ object AppSettings {
     fun autoSaveCrashLog(context: Context): Boolean =
         prefs(context).getBoolean("auto_save_crash_log", true)
 
+    fun setAutoSaveCrashLog(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("auto_save_crash_log", enabled).apply()
+    }
+
     /**
      * When on (default), `AaServiceDiscovery.configFromSettings()` computes
      * `width_margin`/`height_margin` automatically from the car's real

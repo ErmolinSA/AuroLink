@@ -272,6 +272,7 @@
     <string name="update_available">Доступно обновление: v%1$s</string>
     <string name="update_dev_updated">Доступна новая тестовая сборка (%1$s)</string>
     <string name="update_install_now">Скачать и установить сейчас?</string>
+    <string name="update_open_release_prompt">Открыть загрузку новой версии на GitHub?</string>
     <string name="update_no_apk">К этому релизу не прикреплён APK — откроем его страницу на GitHub.</string>
     <string name="update_download">Скачать</string>
     <string name="update_later">Позже</string>

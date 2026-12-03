@@ -50,6 +50,9 @@ class DiagnosticLogger(
 
     fun log(line: String) = write(context, System.currentTimeMillis(), "[$tag] $line")
 
+    /** Synchronously writes and flushes a critical line (e.g. FATAL crash) bypassing async queue drops. */
+    fun logSync(line: String) = writeSync(context, System.currentTimeMillis(), "[$tag] $line")
+
     /** Logs [bytes] as a classic hex+ASCII dump, [direction] e.g. "RX"/"TX". */
     fun logBytes(direction: String, bytes: ByteArray, length: Int) {
         val hex = StringBuilder()
@@ -161,6 +164,7 @@ class DiagnosticLogger(
 
         private val ringLock = Any()
         private val reportLock = Any()
+        private val ioLock = Any()
         private val reportSequence = AtomicLong(0)
         private val recentBuffer = ArrayDeque<String>(MAX_RING_LINES)
         private val markerCounter = AtomicInteger(0)
@@ -271,11 +275,31 @@ class DiagnosticLogger(
             }
             writer.execute {
                 runCatching {
+                    synchronized(ioLock) {
+                        currentFile(appCtx)
+                        val text = "$formatted\n"
+                        out?.write(text)
+                        bytesWritten += text.toByteArray(Charsets.UTF_8).size
+                        if (writer.queue.isEmpty()) out?.flush()
+                    }
+                }
+            }
+        }
+
+        private fun writeSync(context: Context, timeMs: Long, line: String) {
+            val appCtx = context.applicationContext ?: context
+            val formatted = "${synchronized(TIMESTAMP_FORMAT) { TIMESTAMP_FORMAT.format(Date(timeMs)) }}  $line"
+            synchronized(ringLock) {
+                if (recentBuffer.size >= MAX_RING_LINES) recentBuffer.removeFirst()
+                recentBuffer.addLast(formatted)
+            }
+            runCatching {
+                synchronized(ioLock) {
                     currentFile(appCtx)
                     val text = "$formatted\n"
                     out?.write(text)
                     bytesWritten += text.toByteArray(Charsets.UTF_8).size
-                    if (writer.queue.isEmpty()) out?.flush()
+                    out?.flush()
                 }
             }
         }
@@ -464,13 +488,24 @@ class DiagnosticLogger(
 
         private fun flushedCurrentFile(context: Context): File {
             val appCtx = context.applicationContext ?: context
-            // Avoid 2-second self-deadlock if called during an uncaught exception on the logger thread itself.
+            // Avoid self-deadlock if called during an uncaught exception on the logger thread itself.
             if (Thread.currentThread().name == "DiagnosticLogger") {
-                return runCatching { currentFile(appCtx).also { out?.flush() } }
+                return runCatching { synchronized(ioLock) { currentFile(appCtx).also { out?.flush() } } }
                     .getOrElse { currentFileRef ?: File(logDir(appCtx), "aurolink.log") }
             }
-            return runCatching { writer.submit<File> { currentFile(appCtx).also { out?.flush() } }.get(2, TimeUnit.SECONDS) }
-                .getOrElse { currentFileRef ?: File(logDir(appCtx), "aurolink.log") }
+            // Wait briefly for pending queued writes to drain, then always flush under ioLock directly
+            // so a full queue with DiscardOldestPolicy can never skip flushing buffered output.
+            runCatching {
+                writer.submit {
+                    synchronized(ioLock) {
+                        currentFile(appCtx)
+                        out?.flush()
+                    }
+                }.get(2, TimeUnit.SECONDS)
+            }
+            return runCatching {
+                synchronized(ioLock) { currentFile(appCtx).also { out?.flush() } }
+            }.getOrElse { currentFileRef ?: File(logDir(appCtx), "aurolink.log") }
         }
 
         /** Deletes every rolled-over log file and starts fresh on the next write. */
@@ -479,13 +514,15 @@ class DiagnosticLogger(
             return runCatching {
                 writer.submit<Boolean> {
                     synchronized(reportLock) {
-                        synchronized(ringLock) { recentBuffer.clear() }
-                        markerCounter.set(0)
-                        runCatching { out?.close() }
-                        out = null
-                        bytesWritten = 0L
-                        currentFileRef = null
-                        logDir(appCtx).listFiles()?.forEach { it.delete() }
+                        synchronized(ioLock) {
+                            synchronized(ringLock) { recentBuffer.clear() }
+                            markerCounter.set(0)
+                            runCatching { out?.close() }
+                            out = null
+                            bytesWritten = 0L
+                            currentFileRef = null
+                            logDir(appCtx).listFiles()?.forEach { it.delete() }
+                        }
                     }
                     true
                 }.get(2, TimeUnit.SECONDS)

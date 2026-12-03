@@ -298,4 +298,29 @@ class AaDirectTouchRouterTest {
         assertEquals(listOf(1), sent[0].pointers.map { it.third })
         assertEquals(listOf(0), sent[1].pointers.map { it.third })
     }
+
+    @Test
+    fun `multitouch ACTION_CANCEL emits POINTER_UP for secondary finger before final UP`() {
+        val sent = mutableListOf<SentTouch>()
+        val sched = FakeScheduler()
+        val router = AaDirectTouchRouter(
+            onSendTouch = { p, idx, act -> sent += SentTouch(p, idx, act) },
+            onEscapeToHome = {},
+            clockMs = { sched.nowMs },
+            scheduleDelayed = sched::schedule,
+            cancelScheduled = sched::cancel,
+        )
+        router.configure(1920, 1080, 1920, 1080, 0, 0, AppSettings.AaFillMode.FIT, transparentMode = true)
+        router.onTouch(MotionEvent.ACTION_DOWN, 100, 100, slot = 0)
+        router.onTouch(MotionEvent.ACTION_DOWN, 200, 200, slot = 1)
+        sent.clear()
+
+        router.onTouch(MotionEvent.ACTION_CANCEL, 100, 100, slot = 0)
+
+        assertEquals(listOf(6, 1), sent.map { it.action })
+        assertEquals(listOf(0, 1), sent[0].pointers.map { it.third })
+        assertEquals(1, sent[0].actionIndex)
+        assertEquals(listOf(0), sent[1].pointers.map { it.third })
+        assertEquals(0, sent[1].actionIndex)
+    }
 }

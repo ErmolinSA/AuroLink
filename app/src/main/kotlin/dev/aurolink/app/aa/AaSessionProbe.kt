@@ -295,7 +295,10 @@ class AaSessionProbe(
     private var micCapture: AaMicCapture? = null
 
     private var micSessionSeq = 0
+    @Volatile
     private var activeMicSessionId = 0
+    @Volatile
+    private var activeMicMaxUnacked = 2
     @Volatile
     private var micCredits: java.util.concurrent.Semaphore? = null
 
@@ -492,9 +495,36 @@ class AaSessionProbe(
             return
         }
         val ch = activeChannel
+        val activeSock = socket
         draining = ch != null
         logger.log("=== session probe stopped")
         if (active === this) active = null
+        val closedSocket = AtomicBoolean(false)
+        val forceCloseSocket = {
+            if (closedSocket.compareAndSet(false, true)) {
+                draining = false
+                runCatching { activeSock?.close() }
+                runCatching { socket?.close() }
+                socket = null
+                worker?.interrupt()
+                worker = null
+            }
+        }
+        // Hard-deadline guard: even if sendControlEncrypted() blocks forever on AaTlsChannel.writeLock
+        // against a wedged TCP peer, force-close the socket so teardown can never hang.
+        if (ch != null) {
+            Thread({
+                try {
+                    Thread.sleep(SHUTDOWN_ACK_TIMEOUT_MS + 500L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (!closedSocket.get()) {
+                    logger.log("graceful teardown exceeded deadline -- force-closing socket")
+                    forceCloseSocket()
+                }
+            }, "AaSessionProbe-stop-guard").apply { isDaemon = true }.start()
+        }
         // Executors are shut down in run()'s finally AFTER the receive loop exits,
         // preventing RejectedExecutionException races from late UI touches or final frames.
         Thread({
@@ -506,12 +536,8 @@ class AaSessionProbe(
                 if (sent && !shutdownAcked.await(SHUTDOWN_ACK_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                     logger.log("no SHUTDOWN_RESPONSE within ${SHUTDOWN_ACK_TIMEOUT_MS}ms -- closing anyway")
                 }
-                draining = false
             }
-            runCatching { socket?.close() }
-            socket = null
-            worker?.interrupt()
-            worker = null
+            forceCloseSocket()
         }, "AaSessionProbe-stop").apply { isDaemon = true }.start()
     }
 
@@ -902,13 +928,21 @@ class AaSessionProbe(
                         message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE
                     ) {
                         val fields = runCatching { AaProtobuf.parse(chBody) }.getOrNull().orEmpty()
-                        val tsCount = fields.count { it.number == 3 }
-                        val ackCount = if (tsCount > 0) {
-                            tsCount
-                        } else {
-                            fields.firstOrNull { it.number == 2 }?.varint?.toInt()?.coerceIn(1, 32) ?: 1
+                        val ackSessionId = fields.firstOrNull { it.number == 1 }?.varint?.toInt()
+                        if (ackSessionId == null || ackSessionId == activeMicSessionId) {
+                            val tsCount = fields.count { it.number == 3 }
+                            val ackCount = if (tsCount > 0) {
+                                tsCount
+                            } else {
+                                fields.firstOrNull { it.number == 2 }?.varint?.toInt()?.coerceIn(1, 32) ?: 1
+                            }
+                            val credits = micCredits
+                            if (credits != null) {
+                                val headroom = (activeMicMaxUnacked - credits.availablePermits()).coerceAtLeast(0)
+                                val toRelease = ackCount.coerceAtMost(headroom)
+                                if (toRelease > 0) credits.release(toRelease)
+                            }
                         }
-                        micCredits?.release(ackCount)
                     } else if (chId == AaFraming.MSG_MEDIA_MICROPHONE_REQUEST &&
                         message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SOURCE_MICROPHONE
                     ) {
@@ -920,6 +954,7 @@ class AaSessionProbe(
                             stopMicCapture()
                             val sessionId = ++micSessionSeq
                             activeMicSessionId = sessionId
+                            activeMicMaxUnacked = maxUnacked
                             val credits = java.util.concurrent.Semaphore(maxUnacked)
                             micCredits = credits
                             val responseSent = CountDownLatch(1)
@@ -927,10 +962,10 @@ class AaSessionProbe(
                             capture = AaMicCapture(context) { pcm ->
                                 if (!responseSent.await(2, TimeUnit.SECONDS)) return@AaMicCapture
                                 if (micCapture !== capture) return@AaMicCapture
-                                // Pace uplink frames against phone's max_unacked ACKs without
-                                // permanently deadlocking if an older peer skips ACKs.
-                                runCatching { credits.tryAcquire(250, TimeUnit.MILLISECONDS) }
-                                if (micCapture !== capture) return@AaMicCapture
+                                // Strictly respect phone's max_unacked ACKs; drop stale PCM chunk on timeout
+                                // rather than flooding Gearhead without credit.
+                                val acquired = runCatching { credits.tryAcquire(250, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                                if (!acquired || micCapture !== capture) return@AaMicCapture
                                 val payload = ByteArray(8 + pcm.size)
                                 var ts = SystemClock.elapsedRealtime() * 1000L
                                 for (i in 7 downTo 0) { payload[i] = (ts and 0xFF).toByte(); ts = ts shr 8 }

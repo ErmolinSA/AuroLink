@@ -140,6 +140,17 @@ class DeveloperToolsActivity : Activity() {
                 }
             },
         )
+        modesCard.addView(divider())
+        modesCard.addView(
+            buildSwitchRow(
+                title = getString(R.string.pref_auto_save_crash_title),
+                subtitle = getString(R.string.pref_auto_save_crash_summary),
+                initial = AppSettings.autoSaveCrashLog(this),
+            ) { checked ->
+                AppSettings.setAutoSaveCrashLog(this, checked)
+                DiagnosticLogger(this, "debug").log("auto_save_crash_log toggled -> $checked")
+            },
+        )
         root.addView(modesCard)
 
         // Card 2: Live Telemetry + Marker

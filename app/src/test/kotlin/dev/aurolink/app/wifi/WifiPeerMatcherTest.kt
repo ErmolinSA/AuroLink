@@ -39,6 +39,14 @@ class WifiPeerMatcherTest {
     }
 
     @Test
+    fun `does not falsely match short unrelated peer name against longer QR target`() {
+        val peers = listOf(
+            DiscoveredWifiPeer("Android", "11:22:33:44:55:00", "10-0050F204-5"),
+        )
+        assertNull(WifiPeerMatcher.selectBestPeer(peers, targetName = "Android_2a6d"))
+    }
+
+    @Test
     fun `without QR target picks Carbit head unit but ignores unrelated phones`() {
         val phonesOnly = listOf(
             DiscoveredWifiPeer("Galaxy S24", "11:22:33:44:55:66", "10-0050F204-5"),

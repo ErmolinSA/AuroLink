@@ -261,6 +261,27 @@ class UsbLinkForegroundServiceTest {
         }
     }
 
+    @Test
+    fun `onTaskRemoved resets active Wi-Fi search state back to disconnected`() {
+        val controller = Robolectric.buildService(UsbLinkForegroundService::class.java).create()
+        val service = controller.get()
+        ConnectionStateHolder.update {
+            it.copy(
+                phase = ConnectionPhase.RECONNECTING,
+                transportMode = dev.aurolink.app.connection.TransportMode.WIFI,
+                statusDetail = "Поиск Android_2a6d по Wi-Fi…",
+            )
+        }
+        try {
+            service.onTaskRemoved(Intent())
+            assertEquals(ConnectionPhase.DISCONNECTED, ConnectionStateHolder.snapshot.phase)
+            assertEquals(null, ConnectionStateHolder.snapshot.statusDetail)
+            assertEquals(null, ConnectionStateHolder.snapshot.lastError)
+        } finally {
+            controller.destroy()
+        }
+    }
+
     private fun startSniffer(microphoneGranted: Boolean) =
         Robolectric.buildService(
             UsbLinkForegroundService::class.java,

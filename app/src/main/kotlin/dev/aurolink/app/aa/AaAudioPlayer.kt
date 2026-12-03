@@ -535,10 +535,17 @@ class AaAudioPlayer(
     }
 
     /** Stops and permanently marks this player released so late queued tasks cannot leak resources. */
-    @Synchronized
     fun stop() {
         released = true
-        unregisterDeviceCallback()
-        stopInternal(clearCsd = true)
+        // Unblock any AudioTrack.write() currently inside @Synchronized feed() before acquiring this monitor.
+        track?.let { active ->
+            runCatching { active.pause() }
+            runCatching { active.flush() }
+            runCatching { active.stop() }
+        }
+        synchronized(this) {
+            unregisterDeviceCallback()
+            stopInternal(clearCsd = true)
+        }
     }
 }

@@ -10,6 +10,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -20,13 +21,32 @@ import java.util.concurrent.atomic.AtomicReference
 class SocketTransportTest {
 
     @Test
-    fun `isAllowedPeer restricts access to p2p or expected car host`() {
+    fun `isAllowedPeer enforces expected car host strictly even on p2p interfaces`() {
         assertTrue(SocketTransport.isAllowedPeer("p2p-wlan0-0", "192.168.49.1", null))
+        assertTrue(SocketTransport.isAllowedPeer("p2p-wlan0-0", "192.168.49.1", "192.168.49.1"))
+        assertFalse(SocketTransport.isAllowedPeer("p2p-wlan0-0", "192.168.49.99", "192.168.49.1"))
         assertTrue(SocketTransport.isAllowedPeer("wlan0", "192.168.0.1", "192.168.0.1"))
         assertFalse(SocketTransport.isAllowedPeer("wlan0", "192.168.1.99", "192.168.0.1"))
         assertFalse(SocketTransport.isAllowedPeer("wlan0", "192.168.1.99", null))
         assertFalse(SocketTransport.isAllowedPeer("lo", "127.0.0.1", null, allowLoopbackForTest = false))
         assertTrue(SocketTransport.isAllowedPeer("lo", "127.0.0.1", null, allowLoopbackForTest = true))
+    }
+
+    @Test
+    fun `start fails and rolls back all sockets when any required port is already in use`() {
+        val logger = DiagnosticLogger(RuntimeEnvironment.getApplication(), "test-sock-busy")
+        ServerSocket(0).use { occupied ->
+            val transport = SocketTransport(
+                logger = logger,
+                expectedCarHost = "127.0.0.1",
+                handlerFor = { null },
+                onClosed = {},
+                ports = listOf(0, occupied.localPort),
+                allowLoopbackForTest = true,
+            )
+            assertFalse(transport.start())
+            assertTrue(transport.boundPorts().isEmpty())
+        }
     }
 
     @Test

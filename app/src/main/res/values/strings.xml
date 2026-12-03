@@ -270,6 +270,7 @@
     <string name="update_available">Update available: v%1$s</string>
     <string name="update_dev_updated">Dev build updated (%1$s)</string>
     <string name="update_install_now">Download and install now?</string>
+    <string name="update_open_release_prompt">Open the GitHub download for this release?</string>
     <string name="update_no_apk">No APK attached to this release -- opening its GitHub page instead.</string>
     <string name="update_download">Download</string>
     <string name="update_later">Later</string>

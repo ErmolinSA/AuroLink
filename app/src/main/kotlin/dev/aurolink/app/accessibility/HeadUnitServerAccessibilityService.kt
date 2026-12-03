@@ -128,8 +128,15 @@ class HeadUnitServerAccessibilityService : AccessibilityService() {
         performGlobalAction(GLOBAL_ACTION_BACK)
     }
 
-    /** Replays a car tap/swipe on the phone screen while mirroring. */
+    /**
+     * Legacy phone-mirror touch replay. Intentionally no-ops unless the service config declares
+     * `canPerformGestures` (kept disabled for Play Protect hygiene).
+     */
     fun dispatchStroke(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        val caps = serviceInfo?.capabilities ?: 0
+        if (caps and android.accessibilityservice.AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES == 0) {
+            return
+        }
         if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) return
         val safeDuration = durationMs.coerceIn(1L, 60_000L)
         val path = android.graphics.Path().apply {

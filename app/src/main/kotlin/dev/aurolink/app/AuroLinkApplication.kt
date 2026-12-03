@@ -59,7 +59,7 @@ class AuroLinkApplication : Application() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             runCatching {
-                logger.log("FATAL on ${thread.name}: ${Log.getStackTraceString(throwable)}")
+                logger.logSync("FATAL on ${thread.name}: ${Log.getStackTraceString(throwable)}")
             }
             runCatching { dev.aurolink.app.diagnostics.CrashMarker.recordCrash(this, thread.name, throwable) }
             // Owner asked for this directly: a crash log saved automatically,

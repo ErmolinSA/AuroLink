@@ -49,6 +49,8 @@ class AaTlsChannel(
     companion object {
         private const val MAX_PLAINTEXT_CHUNK_BYTES = 0x4000
         private const val MAX_REASSEMBLED_BYTES = 4 * 1024 * 1024
+        private const val MAX_TOTAL_INFLIGHT_BYTES = 8 * 1024 * 1024
+        private const val MAX_PENDING_TLS_BYTES = 512 * 1024
     }
 
     /** Sends an ENCRYPTED control-channel message: payload is TLS-wrapped. */
@@ -205,6 +207,11 @@ class AaTlsChannel(
                 inFlight.remove(frame.channelId)
                 error("message on ch=${frame.channelId} exceeds $MAX_REASSEMBLED_BYTES plaintext bytes")
             }
+            val totalInFlight = inFlight.values.sumOf { it.payload.size() } + plain.size
+            if (totalInFlight > MAX_TOTAL_INFLIGHT_BYTES) {
+                inFlight.clear()
+                error("total in-flight AA reassembly exceeds $MAX_TOTAL_INFLIGHT_BYTES bytes")
+            }
             entry.payload.write(plain)
 
             if (frame.isLast) {
@@ -254,6 +261,10 @@ class AaTlsChannel(
      * deadlocks the stream (that bug cost us a live session, see roadmap).
      */
     private fun unwrap(record: ByteArray): ByteArray = synchronized(sslLock) {
+        if (pending.size + record.size > MAX_PENDING_TLS_BYTES) {
+            pending = ByteArray(0)
+            error("pending TLS unwrap buffer exceeds $MAX_PENDING_TLS_BYTES bytes")
+        }
         pending += record
         val out = ByteArrayOutputStream()
         var closed = false

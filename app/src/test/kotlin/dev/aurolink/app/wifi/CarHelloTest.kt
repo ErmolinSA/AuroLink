@@ -120,4 +120,40 @@ class CarHelloTest {
             assertTrue("Expected cancel to abort well before 5s timeout, took ${elapsedMs}ms", elapsedMs < 1_500L)
         }
     }
+
+    @Test
+    fun `send does not fall back to unbound default network when localAddress bind fails`() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val accepted = java.util.concurrent.atomic.AtomicInteger(0)
+            val serverThread = Thread {
+                runCatching {
+                    server.soTimeout = 1_000
+                    server.accept().use { s ->
+                        accepted.incrementAndGet()
+                        val replyBody = """{"status":true}""".toByteArray(Charsets.UTF_8)
+                        val total = 16 + replyBody.size
+                        val reply = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
+                            .putInt(CarHello.ANSWER).putInt(total).putInt(CarHello.ANSWER xor total).putInt(0)
+                            .put(replyBody).array()
+                        s.getOutputStream().write(reply)
+                        s.getOutputStream().flush()
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            // Non-local RFC 5737 address triggers BindException when attempting socket.bind(localAddress, 0).
+            val unbindableLocal = InetAddress.getByName("203.0.113.1")
+            val ok = CarHello.send(
+                host = "127.0.0.1",
+                localAddress = unbindableLocal,
+                port = server.localPort,
+                maxAttempts = 1,
+                connectTimeoutMs = 500,
+            )
+            serverThread.join(1_500)
+
+            assertFalse("CarHello must not succeed via unbound fallback when explicit localAddress cannot bind", ok)
+            assertEquals("CarHello must not connect over unbound default route", 0, accepted.get())
+        }
+    }
 }

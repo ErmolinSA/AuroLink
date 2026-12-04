@@ -111,17 +111,25 @@ class AaPcmAudioPlayer(
         setPlaybackActive(false)
     }
 
-    @Synchronized
     fun stop() {
         released = true
-        unregisterDeviceCallback()
-        track?.let {
-            runCatching { it.stop() }
-            runCatching { it.release() }
+        // Wake any feed() currently blocked inside AudioTrack.write() BEFORE taking the monitor
+        // so teardown can never deadlock against AudioFlinger.
+        track?.let { active ->
+            runCatching { active.pause() }
+            runCatching { active.flush() }
+            runCatching { active.stop() }
         }
-        track = null
-        trackStarted = false
-        setPlaybackActive(false)
+        synchronized(this) {
+            unregisterDeviceCallback()
+            track?.let {
+                runCatching { it.stop() }
+                runCatching { it.release() }
+            }
+            track = null
+            trackStarted = false
+            setPlaybackActive(false)
+        }
     }
 
     private fun ensureTrack(): AudioTrack? {

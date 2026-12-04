@@ -132,11 +132,60 @@ class WifiDirectConnectorTest {
         )
     }
 
+    @Test
+    @Suppress("DEPRECATION")
+    fun `NsdManager ignores resolved service IP outside active P2P subnet when group is formed`() {
+        val env = createConnector(targetName = "Android_2a6d")
+        var capturedListener: NsdManager.DiscoveryListener? = null
+        doAnswer { inv ->
+            capturedListener = inv.getArgument(2)
+            null
+        }.`when`(env.nsd).discoverServices(anyString(), anyInt(), any(NsdManager.DiscoveryListener::class.java))
+
+        doAnswer { inv ->
+            val info = inv.getArgument<android.net.nsd.NsdServiceInfo>(0)
+            val resolveListener = inv.getArgument<NsdManager.ResolveListener>(1)
+            resolveListener.onServiceResolved(info)
+            null
+        }.`when`(env.nsd).resolveService(any(), any())
+
+        env.startConnector()
+        env.deliverConnectionInfo(groupFormed = true, isGroupOwner = true, ownerIp = "192.168.49.1", preExistingMatch = true)
+
+        val rogueInfo = android.net.nsd.NsdServiceInfo().apply {
+            serviceName = "EasyConn"
+            serviceType = "_EasyConn._tcp."
+            @Suppress("DEPRECATION")
+            host = InetAddress.getByName("10.0.0.55")
+            port = 10930
+        }
+        capturedListener!!.onServiceFound(rogueInfo)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(
+            "Expected out-of-subnet mDNS service 10.0.0.55 to be ignored while on 192.168.49.1/24",
+            env.reachableHosts.isEmpty(),
+        )
+
+        val validInfo = android.net.nsd.NsdServiceInfo().apply {
+            serviceName = "EasyConn"
+            serviceType = "_EasyConn._tcp."
+            @Suppress("DEPRECATION")
+            host = InetAddress.getByName("192.168.49.41")
+            port = 10930
+        }
+        capturedListener!!.onServiceFound(validInfo)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(listOf("192.168.49.41"), env.reachableHosts)
+    }
+
     private class TestEnv(
         val connector: WifiDirectConnector,
         val p2p: WifiP2pManager,
         val nsd: NsdManager,
         val failedReasons: MutableList<String>,
+        val reachableHosts: MutableList<String>,
         private val onStart: () -> Unit,
         private val onConnInfo: (Boolean, Boolean, String, Boolean) -> Unit,
         private val onPeerList: (String, String, Int) -> Unit,
@@ -166,6 +215,7 @@ class WifiDirectConnectorTest {
         }.`when`(p2p).requestGroupInfo(any(), any())
 
         val failedReasons = mutableListOf<String>()
+        val reachableHosts = mutableListOf<String>()
         val logger = DiagnosticLogger(app, "wifi-test")
         val connector = WifiDirectConnector(
             context = app,
@@ -175,7 +225,9 @@ class WifiDirectConnectorTest {
             listener = object : WifiDirectConnector.Listener {
                 override fun onStatusUpdate(detail: String) = Unit
                 override fun onPeerConnected(peerName: String, peerAddress: String?) = Unit
-                override fun onCarReachable(host: String, localAddress: InetAddress?, carName: String) = Unit
+                override fun onCarReachable(host: String, localAddress: InetAddress?, carName: String) {
+                    reachableHosts += host
+                }
                 override fun onGroupLost() = Unit
                 override fun onFailed(reason: String) {
                     failedReasons += reason
@@ -202,6 +254,7 @@ class WifiDirectConnectorTest {
             p2p = p2p,
             nsd = nsd,
             failedReasons = failedReasons,
+            reachableHosts = reachableHosts,
             onStart = { assertTrue(connector.start()) },
             onConnInfo = { formed, isGo, ownerIp, preExistingMatch ->
                 val info = WifiP2pInfo().apply {

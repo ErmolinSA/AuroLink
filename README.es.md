@@ -22,7 +22,7 @@ Compatible con vehículos equipados con pantallas CarbitLink / EasyConnection (*
 
 👉 **[Descargar la última versión de AuroLink (APK) desde Releases](https://github.com/ErmolinSA/AuroLink/releases)**
 
-> Selecciona el archivo **`AuroLink-0.0.1-beta-release.apk`** (compilación firmada de lanzamiento, paquete `dev.aurolink.app`).  
+> Selecciona el archivo **`AuroLink-0.0.2-beta-release.apk`** (compilación firmada de lanzamiento, paquete `dev.aurolink.app`).  
 > Requiere **Android 10 o superior** y tener **Android Auto** instalado (normalmente ya viene integrado en Android).
 
 ---
@@ -30,7 +30,7 @@ Compatible con vehículos equipados con pantallas CarbitLink / EasyConnection (*
 ## Configuración en 3 minutos (guía paso a paso)
 
 ### Paso 1. Instalar el APK
-1. Descarga `AuroLink-0.0.1-beta-release.apk` en tu teléfono y ábrelo.
+1. Descarga `AuroLink-0.0.2-beta-release.apk` en tu teléfono y ábrelo.
 2. Si Android solicita permiso para instalar desde el navegador o Telegram, activa **"Permitir desde esta fuente"**.
 3. **¿Por qué puede aparecer un aviso de Google Play Protect?**  
    La app se distribuye directamente en GitHub (fuera de Google Play), por lo que Android muestra un aviso estándar para cualquier APK externo. Todo el código fuente de AuroLink es público en este repositorio.  
@@ -102,7 +102,7 @@ Casi siempre falta completar el **Paso 3** (modo desarrollador en Android Auto).
 - **Reconexión USB inteligente:** se reconecta automáticamente tras cortes de USB o apagar y volver a encender el motor sin desconectar el cable.
 - **Audio estable:** mezclador de software unificado para música, indicaciones de navegación, sonidos del sistema y micrófono.
 - **Multitáctil directo** (zoom con dos dedos en mapas) y controles Atrás / Inicio.
-- **Privacidad y permisos mínimos:** **sin** acceso a notificaciones/SMS, **sin** ubicación GPS, **sin** captura de pantalla (`MediaProjection`) y **sin** instalación silenciosa de APK; la accesibilidad está limitada exclusivamente a `com.google.android.projection.gearhead`.
+- **Privacidad y permisos mínimos:** **sin** acceso a notificaciones/SMS, **sin** permiso `CAMERA` (el escáner QR usa Google Code Scanner), **sin** rastreo GPS (en Android 13+ usa `NEARBY_WIFI_DEVICES` con `neverForLocation`; en Android 10–12 el sistema exige `ACCESS_FINE_LOCATION` solo para buscar dispositivos Wi-Fi Direct), **sin** captura de pantalla (`MediaProjection`) y **sin** instalación silenciosa de APK; la accesibilidad está limitada exclusivamente a `com.google.android.projection.gearhead`.
 
 ---
 

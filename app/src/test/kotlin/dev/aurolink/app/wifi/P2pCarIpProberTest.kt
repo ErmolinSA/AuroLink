@@ -69,4 +69,12 @@ class P2pCarIpProberTest {
             acceptThread.join(1_000)
         }
     }
+
+    @Test
+    fun `default worker count stays bounded for low-noise fallback scanning`() {
+        assertTrue(
+            "Expected default fallback worker count <= 12, got ${P2pCarIpProber.DEFAULT_WORKER_COUNT}",
+            P2pCarIpProber.DEFAULT_WORKER_COUNT in 4..12,
+        )
+    }
 }

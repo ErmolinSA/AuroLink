@@ -612,12 +612,20 @@ class WifiDirectConnector(
                         val svcName = info.serviceName?.takeIf { it.isNotBlank() }
                         logger.log("mDNS resolved: '$svcName' -> $host:${info.port}")
                         if (!closed && !carReported) {
+                            val localP2p = localP2pAddressProvider()
+                            val localHost = localP2p?.hostAddress
+                            if (groupFormed && localHost != null &&
+                                (host == localHost || !P2pMdnsQuerier.isAcceptableP2pPeerIp(host, localHost))
+                            ) {
+                                logger.log("mDNS ignored out-of-subnet service '$svcName' -> $host (localP2p=$localHost)")
+                                return
+                            }
                             val expected = targetName?.trim()?.takeIf { it.isNotEmpty() }
                             if (groupFormed || expected == null || WifiPeerMatcher.nameMatchesTarget(svcName, expected)) {
                                 main.post {
                                     reportCarReachable(
                                         host = host,
-                                        localAddress = localP2pAddressProvider(),
+                                        localAddress = localP2p,
                                         carName = connectedPeerName ?: expected ?: svcName ?: "CarbitLink",
                                     )
                                 }

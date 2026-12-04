@@ -22,7 +22,7 @@ Compatível com veículos equipados com multimídia CarbitLink / EasyConnection 
 
 👉 **[Baixar a versão mais recente do AuroLink (APK) em Releases](https://github.com/ErmolinSA/AuroLink/releases)**
 
-> Escolha o arquivo **`AuroLink-0.0.1-beta-release.apk`** (compilação oficial assinada, pacote `dev.aurolink.app`).  
+> Escolha o arquivo **`AuroLink-0.0.2-beta-release.apk`** (compilação oficial assinada, pacote `dev.aurolink.app`).  
 > Requer **Android 10 ou superior** e **Android Auto** instalado (geralmente já vem nativo no Android).
 
 ---
@@ -30,7 +30,7 @@ Compatível com veículos equipados com multimídia CarbitLink / EasyConnection 
 ## Configuração em 3 minutos (passo a passo)
 
 ### Passo 1. Instalar o APK
-1. Baixe o arquivo `AuroLink-0.0.1-beta-release.apk` no celular e abra-o.
+1. Baixe o arquivo `AuroLink-0.0.2-beta-release.apk` no celular e abra-o.
 2. Se o Android pedir permissão para instalar pelo navegador ou Telegram, ative **"Permitir desta fonte"**.
 3. **Por que aparece um aviso do Google Play Protect?**  
    Como o aplicativo é distribuído diretamente no GitHub (fora da Google Play), o Android exibe o aviso padrão para qualquer APK externo. Todo o código-fonte do AuroLink é aberto neste repositório.  
@@ -102,7 +102,7 @@ Quase sempre falta concluir o **Passo 3** (modo desenvolvedor no Android Auto). 
 - **Reconexão USB automática:** reconecta sozinho após quedas de USB ou desligar e religar a ignição sem precisar desconectar o cabo.
 - **Áudio estável:** mixer unificado de software para música, avisos de navegação, sons do sistema e microfone.
 - **Multitoque direto** (zoom com dois dedos nos mapas) e botões Voltar / Início.
-- **Permissões mínimas e privacidade:** **sem** leitura de notificações/SMS, **sem** acesso à localização GPS, **sem** captura de tela (`MediaProjection`) e **sem** instalação silenciosa de APK; o serviço de acessibilidade é restrito exclusivamente ao pacote `com.google.android.projection.gearhead`.
+- **Permissões mínimas e privacidade:** **sem** leitura de notificações/SMS, **sem** permissão `CAMERA` (o leitor de QR usa Google Code Scanner), **sem** rastreamento GPS (no Android 13+ usa `NEARBY_WIFI_DEVICES` com `neverForLocation`; no Android 10–12 o sistema exige `ACCESS_FINE_LOCATION` apenas para descoberta Wi-Fi Direct), **sem** captura de tela (`MediaProjection`) e **sem** instalação silenciosa de APK; o serviço de acessibilidade é restrito exclusivamente ao pacote `com.google.android.projection.gearhead`.
 
 ---
 

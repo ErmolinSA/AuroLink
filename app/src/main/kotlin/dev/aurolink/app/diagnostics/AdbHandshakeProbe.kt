@@ -103,9 +103,9 @@ class AdbHandshakeProbe(private val context: Context) {
             pending += buffer.copyOfRange(0, n)
 
             while (true) {
-                // Stale bytes from a previous session can precede the first
-                // real header; drop until a header's magic checks out.
-                while (pending.size >= 24 && !headerMagicValid(pending)) {
+                // Stale bytes or corrupt headers (bad magic or impossible dataLength) can precede
+                // the first real header; advance byte-by-byte until a valid header is aligned.
+                while (pending.size >= 24 && !headerValid(pending)) {
                     pending = pending.copyOfRange(1, pending.size)
                 }
                 val (message, consumed) = parseAdbMessage(pending) ?: break
@@ -266,9 +266,13 @@ class AdbHandshakeProbe(private val context: Context) {
         return AdbMessage(command, arg0, arg1, dataLength, dataCheck, payload) to (24 + dataLength)
     }
 
-    private fun headerMagicValid(bytes: ByteArray): Boolean {
+    private fun headerValid(bytes: ByteArray): Boolean {
+        if (bytes.size < 24) return false
         val bb = ByteBuffer.wrap(bytes, 0, 24).order(ByteOrder.LITTLE_ENDIAN)
-        return bb.getInt(20) == bb.getInt(0) xor -1
+        val cmd = bb.getInt(0)
+        val dataLength = bb.getInt(12)
+        val magic = bb.getInt(20)
+        return magic == (cmd xor -1) && dataLength in 0..MAX_ADB_PAYLOAD
     }
 
     private fun buildAdbMessage(command: Int, arg0: Int, arg1: Int, payload: ByteArray): ByteArray {

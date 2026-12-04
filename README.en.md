@@ -22,7 +22,7 @@ Works with vehicles equipped with CarbitLink / EasyConnection head units (**Jeto
 
 👉 **[Download the latest AuroLink APK from Releases](https://github.com/ErmolinSA/AuroLink/releases)**
 
-> Pick **`AuroLink-0.0.1-beta-release.apk`** (signed release build, package `dev.aurolink.app`).  
+> Pick **`AuroLink-0.0.2-beta-release.apk`** (signed release build, package `dev.aurolink.app`).  
 > Requires **Android 10 or newer** and **Android Auto** installed (usually pre-installed on Android).
 
 ---
@@ -30,7 +30,7 @@ Works with vehicles equipped with CarbitLink / EasyConnection head units (**Jeto
 ## 3-Minute Setup Guide
 
 ### Step 1. Install the APK
-1. Download `AuroLink-0.0.1-beta-release.apk` to your phone and open it.
+1. Download `AuroLink-0.0.2-beta-release.apk` to your phone and open it.
 2. If Android asks for permission to install from your browser / Telegram, enable **"Allow from this source"**.
 3. **Why does Google Play Protect show a warning?**  
    AuroLink is distributed directly via GitHub (outside Google Play), so Android and Play Protect show a standard warning for sideloaded APKs. All source code is open right here in this repository.  
@@ -102,7 +102,7 @@ Almost always this means **Step 3** (Android Auto developer mode) has not been c
 - **Resilient USB link:** automatic reconnection after USB drops or engine off/on ignition cycles without unplugging the cable.
 - **Unified software audio mixer:** mixes media, navigation guidance, and system audio into a single stable `AudioTrack` (eliminates Android 14–17 `AudioFlinger` dead-track storms), plus working voice/microphone and call handling.
 - **Direct multi-touch** (pinch-to-zoom on maps) and Back / Home controls.
-- **Minimal permissions & privacy:** **no** Notification Listener, **no** GPS location access, **no** screen capture (`MediaProjection`), and **no** silent APK installer; Accessibility Service is strictly scoped to `com.google.android.projection.gearhead`.
+- **Minimal permissions & privacy:** **no** Notification Listener, **no** `CAMERA` permission (QR scanning uses Google Code Scanner), **no** GPS tracking (Android 13+ uses `NEARBY_WIFI_DEVICES` with `neverForLocation`; on Android 10–12 the OS mandates `ACCESS_FINE_LOCATION` solely for Wi-Fi Direct peer discovery), **no** screen capture (`MediaProjection`), and **no** silent APK installer; Accessibility Service is strictly scoped to `com.google.android.projection.gearhead`.
 - **Universal OLED dark design:** clean `#06080B` interface with a live connection hub, built-in diagnostic console, and automatic log cleanup.
 
 ---

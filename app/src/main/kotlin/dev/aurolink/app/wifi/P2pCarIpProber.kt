@@ -25,10 +25,10 @@ class P2pCarIpProber(
     private val port: Int = CarHello.PORT,
     private val logger: DiagnosticLogger?,
     private val initialDelayMs: Long = 1_200L,
-    private val fullScanDelayMs: Long = 2_500L,
+    private val fullScanDelayMs: Long = 3_500L,
     private val passRetryDelayMs: Long = 1_500L,
     private val maxPasses: Int = 2,
-    private val workerCount: Int = 24,
+    private val workerCount: Int = DEFAULT_WORKER_COUNT,
     private val connectTimeoutMs: Int = 250,
     private val preferredTimeoutMs: Int = 450,
     private val candidatesOverride: List<String>? = null,
@@ -160,6 +160,8 @@ class P2pCarIpProber(
     }
 
     companion object {
+        const val DEFAULT_WORKER_COUNT = 10
+
         fun buildCandidates(localHost: String, preferredHost: String? = null): List<String> {
             val octets = P2pMdnsQuerier.parseIpv4(localHost) ?: return emptyList()
             val prefix = "${octets[0]}.${octets[1]}.${octets[2]}."

@@ -25,9 +25,8 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -162,6 +161,8 @@ class DiagnosticLogger(
         private const val MAX_RING_LINES = 400
         private val TIMESTAMP_FORMAT = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US)
 
+        private data class PendingLog(val context: Context, val formatted: String)
+
         private val ringLock = Any()
         private val reportLock = Any()
         private val ioLock = Any()
@@ -169,23 +170,60 @@ class DiagnosticLogger(
         private val recentBuffer = ArrayDeque<String>(MAX_RING_LINES)
         private val markerCounter = AtomicInteger(0)
 
-        // One thread owns the file and callers only enqueue, so the AA receive loop
-        // never waits on disk. Bounded queue prevents OOM under heavy verbose logging.
-        private val writer = ThreadPoolExecutor(
-            1,
-            1,
-            0L,
-            TimeUnit.MILLISECONDS,
-            LinkedBlockingQueue(MAX_QUEUE_CAPACITY),
-            { r -> Thread(r, "DiagnosticLogger").apply { isDaemon = true } },
-            ThreadPoolExecutor.DiscardOldestPolicy(),
-        )
+        // Bounded queue + dedicated consumer thread keeps disk I/O off caller threads while allowing
+        // flushedCurrentFile() to drain all pending entries directly under ioLock (never losing tail
+        // lines to DiscardOldestPolicy evicting a flush task).
+        private val pendingQueue = ArrayBlockingQueue<PendingLog>(MAX_QUEUE_CAPACITY)
+        private val pruneExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "DiagnosticLogger-prune").apply { isDaemon = true }
+        }
+        @Suppress("unused")
+        private val writerThread = Thread({
+            while (true) {
+                try {
+                    val first = pendingQueue.take()
+                    val rotated = synchronized(ioLock) {
+                        var pruneTarget = writeEntryLocked(first)
+                        var drained = 0
+                        while (drained < 256) {
+                            val next = pendingQueue.poll() ?: break
+                            val nextPrune = writeEntryLocked(next)
+                            if (nextPrune != null) pruneTarget = nextPrune
+                            drained++
+                        }
+                        if (pendingQueue.isEmpty()) runCatching { out?.flush() }
+                        pruneTarget
+                    }
+                    rotated?.let { (dir, keep) -> schedulePruneOldFiles(dir, keep) }
+                } catch (_: InterruptedException) {
+                    // Keep daemon consumer alive across accidental interrupts.
+                } catch (_: Throwable) {
+                }
+            }
+        }, "DiagnosticLogger").apply {
+            isDaemon = true
+            start()
+        }
 
         @Volatile
         private var currentFileRef: File? = null
         private var out: Writer? = null
         private var bytesWritten = 0L
         private var fileSequence = 0L
+
+        private fun enqueuePending(entry: PendingLog) {
+            while (!pendingQueue.offer(entry)) {
+                pendingQueue.poll()
+            }
+        }
+
+        private fun schedulePruneOldFiles(dir: File, keep: File?) {
+            runCatching {
+                pruneExecutor.execute {
+                    runCatching { pruneOldFiles(dir, keep) }
+                }
+            }
+        }
 
         private fun logDir(context: Context): File {
             val base = context.filesDir ?: context.getExternalFilesDir(null)
@@ -237,8 +275,10 @@ class DiagnosticLogger(
          */
         fun pruneStaleFiles(context: Context, nowMs: Long = System.currentTimeMillis()) {
             val appCtx = context.applicationContext ?: context
-            writer.execute {
-                runCatching { pruneStaleFilesNow(appCtx, nowMs) }
+            runCatching {
+                pruneExecutor.execute {
+                    runCatching { pruneStaleFilesNow(appCtx, nowMs) }
+                }
             }
         }
 
@@ -251,9 +291,14 @@ class DiagnosticLogger(
             }
         }
 
-        private fun currentFile(context: Context): File {
+        /**
+         * Caller MUST hold [ioLock] and MUST NOT acquire [reportLock] inside [ioLock].
+         * Returns `(file, pruneTarget)` where `pruneTarget` (if non-null) should be pruned
+         * asynchronously after releasing [ioLock].
+         */
+        private fun currentFileLocked(context: Context): Pair<File, Pair<File, File>?> {
             val existing = currentFileRef
-            if (existing != null && out != null && bytesWritten <= MAX_BYTES_PER_FILE) return existing
+            if (existing != null && out != null && bytesWritten <= MAX_BYTES_PER_FILE) return existing to null
             runCatching { out?.close() }
             val dir = logDir(context)
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
@@ -262,8 +307,32 @@ class DiagnosticLogger(
             out = BufferedWriter(FileWriter(file, true))
             bytesWritten = file.length()
             currentFileRef = file
-            pruneOldFiles(dir, file)
-            return file
+            return file to (dir to file)
+        }
+
+        /** Caller holds [ioLock]. */
+        private fun writeEntryLocked(entry: PendingLog): Pair<File, File>? {
+            var rotated: Pair<File, File>? = null
+            runCatching {
+                val (_, pruneTarget) = currentFileLocked(entry.context)
+                rotated = pruneTarget
+                val text = "${entry.formatted}\n"
+                out?.write(text)
+                bytesWritten += text.toByteArray(Charsets.UTF_8).size
+            }
+            return rotated
+        }
+
+        /** Caller holds [ioLock]. Drains all queued log entries up to current queue depth. */
+        private fun drainPendingLocked(): Pair<File, File>? {
+            var lastRotated: Pair<File, File>? = null
+            var remaining = pendingQueue.size.coerceAtLeast(1)
+            while (remaining-- > 0) {
+                val entry = pendingQueue.poll() ?: break
+                val rotated = writeEntryLocked(entry)
+                if (rotated != null) lastRotated = rotated
+            }
+            return lastRotated
         }
 
         private fun write(context: Context, timeMs: Long, line: String) {
@@ -273,17 +342,7 @@ class DiagnosticLogger(
                 if (recentBuffer.size >= MAX_RING_LINES) recentBuffer.removeFirst()
                 recentBuffer.addLast(formatted)
             }
-            writer.execute {
-                runCatching {
-                    synchronized(ioLock) {
-                        currentFile(appCtx)
-                        val text = "$formatted\n"
-                        out?.write(text)
-                        bytesWritten += text.toByteArray(Charsets.UTF_8).size
-                        if (writer.queue.isEmpty()) out?.flush()
-                    }
-                }
-            }
+            enqueuePending(PendingLog(appCtx, formatted))
         }
 
         private fun writeSync(context: Context, timeMs: Long, line: String) {
@@ -293,15 +352,14 @@ class DiagnosticLogger(
                 if (recentBuffer.size >= MAX_RING_LINES) recentBuffer.removeFirst()
                 recentBuffer.addLast(formatted)
             }
-            runCatching {
-                synchronized(ioLock) {
-                    currentFile(appCtx)
-                    val text = "$formatted\n"
-                    out?.write(text)
-                    bytesWritten += text.toByteArray(Charsets.UTF_8).size
-                    out?.flush()
-                }
+            val rotated = synchronized(ioLock) {
+                var pruneTarget = drainPendingLocked()
+                val syncPrune = writeEntryLocked(PendingLog(appCtx, formatted))
+                if (syncPrune != null) pruneTarget = syncPrune
+                runCatching { out?.flush() }
+                pruneTarget
             }
+            rotated?.let { (dir, keep) -> schedulePruneOldFiles(dir, keep) }
         }
 
         /** Fast, non-blocking snapshot of the latest in-memory log lines for the live debug console. */
@@ -488,44 +546,37 @@ class DiagnosticLogger(
 
         private fun flushedCurrentFile(context: Context): File {
             val appCtx = context.applicationContext ?: context
-            // Avoid self-deadlock if called during an uncaught exception on the logger thread itself.
-            if (Thread.currentThread().name == "DiagnosticLogger") {
-                return runCatching { synchronized(ioLock) { currentFile(appCtx).also { out?.flush() } } }
-                    .getOrElse { currentFileRef ?: File(logDir(appCtx), "aurolink.log") }
-            }
-            // Wait briefly for pending queued writes to drain, then always flush under ioLock directly
-            // so a full queue with DiscardOldestPolicy can never skip flushing buffered output.
-            runCatching {
-                writer.submit {
-                    synchronized(ioLock) {
-                        currentFile(appCtx)
-                        out?.flush()
-                    }
-                }.get(2, TimeUnit.SECONDS)
-            }
-            return runCatching {
-                synchronized(ioLock) { currentFile(appCtx).also { out?.flush() } }
+            var rotated: Pair<File, File>? = null
+            val file = runCatching {
+                synchronized(ioLock) {
+                    rotated = drainPendingLocked()
+                    val (current, openedPrune) = currentFileLocked(appCtx)
+                    if (openedPrune != null) rotated = openedPrune
+                    out?.flush()
+                    current
+                }
             }.getOrElse { currentFileRef ?: File(logDir(appCtx), "aurolink.log") }
+            rotated?.let { (dir, keep) -> schedulePruneOldFiles(dir, keep) }
+            return file
         }
 
         /** Deletes every rolled-over log file and starts fresh on the next write. */
         fun clearAll(context: Context): Boolean {
             val appCtx = context.applicationContext ?: context
             return runCatching {
-                writer.submit<Boolean> {
-                    synchronized(reportLock) {
-                        synchronized(ioLock) {
-                            synchronized(ringLock) { recentBuffer.clear() }
-                            markerCounter.set(0)
-                            runCatching { out?.close() }
-                            out = null
-                            bytesWritten = 0L
-                            currentFileRef = null
-                            logDir(appCtx).listFiles()?.forEach { it.delete() }
-                        }
+                synchronized(reportLock) {
+                    synchronized(ioLock) {
+                        pendingQueue.clear()
+                        synchronized(ringLock) { recentBuffer.clear() }
+                        markerCounter.set(0)
+                        runCatching { out?.close() }
+                        out = null
+                        bytesWritten = 0L
+                        currentFileRef = null
+                        logDir(appCtx).listFiles()?.forEach { it.delete() }
                     }
-                    true
-                }.get(2, TimeUnit.SECONDS)
+                }
+                true
             }.getOrDefault(false)
         }
     }

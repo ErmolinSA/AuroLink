@@ -49,6 +49,7 @@ class CarSession(
     private val accessory: UsbAccessory?,
     private val phone: PhoneActions,
     private val wifiTarget: WifiTarget? = null,
+    private val onWifiConfirmed: ((carName: String, host: String) -> Unit)? = null,
     private val onEnded: (String) -> Unit,
 ) : MirrorHost {
 
@@ -57,7 +58,7 @@ class CarSession(
         accessory: UsbAccessory,
         phone: PhoneActions,
         onEnded: (String) -> Unit,
-    ) : this(context, accessory, phone, null, onEnded)
+    ) : this(context, accessory, phone, null, null, onEnded)
 
     data class WifiTarget(
         val host: String,
@@ -284,6 +285,9 @@ class CarSession(
                 hasCarConnected = { sock.acceptedConnections > 0 },
             )
             logger.log("Wi-Fi CarHello finished: ok=$helloOk accepted=${sock.acceptedConnections}")
+            if (!released && (helloOk || sock.acceptedConnections > 0)) {
+                runCatching { onWifiConfirmed?.invoke(target.deviceName, target.host) }
+            }
             val deadline = SystemClock.elapsedRealtime() + WIFI_CONNECT_BACK_TIMEOUT_MS
             while (!released && sock.acceptedConnections == 0 && SystemClock.elapsedRealtime() < deadline) {
                 try {
@@ -291,6 +295,9 @@ class CarSession(
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
+            }
+            if (!released && sock.acceptedConnections > 0 && !helloOk) {
+                runCatching { onWifiConfirmed?.invoke(target.deviceName, target.host) }
             }
             if (!released && sock.acceptedConnections == 0) {
                 sock.stop(
@@ -377,8 +384,8 @@ class CarSession(
         }, "CarWeather").also { it.isDaemon = true; it.start() }
     }
 
-    fun stop() {
-        transport?.stop("stopped by user") ?: release()
+    fun stop(reason: String = "stopped by user") {
+        transport?.stop(reason) ?: release()
     }
 
     fun setProjection(projection: MediaProjection) {

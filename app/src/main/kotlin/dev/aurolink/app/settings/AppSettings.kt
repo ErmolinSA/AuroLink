@@ -219,4 +219,8 @@ object AppSettings {
         editor.putString("wifi_last_car_ip", trimmedIp)
         editor.apply()
     }
+
+    fun clearLastWifiCarIp(context: Context) {
+        prefs(context).edit().remove("wifi_last_car_ip").apply()
+    }
 }

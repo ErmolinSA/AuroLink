@@ -161,8 +161,8 @@ object CarHello {
             } catch (e: BindException) {
                 cancelHandle?.untrack(bound)
                 runCatching { bound.close() }
-                logger?.log("CarHello local bind ${localAddress.hostAddress} failed (falling back to unbound): ${e.message}")
-                return connectUnbound(host, port, timeoutMs, logger, attempt, cancelHandle)
+                logger?.log("CarHello local bind ${localAddress.hostAddress} failed (not falling back to default network): ${e.message}")
+                return null
             } catch (e: IOException) {
                 cancelHandle?.untrack(bound)
                 runCatching { bound.close() }

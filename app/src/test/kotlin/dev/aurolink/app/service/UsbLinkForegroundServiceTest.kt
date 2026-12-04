@@ -282,6 +282,106 @@ class UsbLinkForegroundServiceTest {
         }
     }
 
+    @Test
+    fun `Wi-Fi transient failure schedules reconnect keeping target and stops after ACTION_STOP`() {
+        val app = RuntimeEnvironment.getApplication()
+        val startIntent = Intent(app, UsbLinkForegroundService::class.java)
+            .setAction(UsbLinkForegroundService.ACTION_START_WIFI_SESSION)
+            .putExtra(UsbLinkForegroundService.EXTRA_WIFI_TARGET_NAME, "Android_2a6d")
+        val controller = Robolectric.buildService(UsbLinkForegroundService::class.java, startIntent).create()
+        val service = controller.get()
+        var capturedListener: dev.aurolink.app.wifi.WifiDirectConnector.Listener? = null
+        try {
+            mockConstruction(dev.aurolink.app.wifi.WifiDirectConnector::class.java) { mockConn, ctx ->
+                capturedListener = ctx.arguments()[4] as dev.aurolink.app.wifi.WifiDirectConnector.Listener
+                org.mockito.Mockito.`when`(mockConn.start()).thenReturn(true)
+            }.use { construction ->
+                controller.startCommand(0, 1)
+                assertEquals(1, construction.constructed().size)
+
+                // Simulate transient P2P timeout failure -> should schedule reconnect attempt 1!
+                capturedListener!!.onFailed("Не удалось найти Android_2a6d по Wi-Fi.")
+                assertEquals(ConnectionPhase.RECONNECTING, ConnectionStateHolder.snapshot.phase)
+                assertEquals(1, ConnectionStateHolder.snapshot.reconnectAttempts)
+
+                // Advance past 2s backoff -> second WifiDirectConnector created for the same target!
+                shadowOf(Looper.getMainLooper()).idleFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(2, construction.constructed().size)
+
+                // Explicit ACTION_STOP cancels reconnect permanently
+                val stopIntent = Intent(app, UsbLinkForegroundService::class.java)
+                    .setAction(UsbLinkForegroundService.ACTION_STOP)
+                service.onStartCommand(stopIntent, 0, 2)
+                capturedListener!!.onFailed("Не удалось найти Android_2a6d по Wi-Fi.")
+                shadowOf(Looper.getMainLooper()).idleFor(15, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(2, construction.constructed().size)
+                assertEquals(ConnectionPhase.DISCONNECTED, ConnectionStateHolder.snapshot.phase)
+            }
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun `Wi-Fi disabled error stops cleanly without scheduling reconnect`() {
+        val app = RuntimeEnvironment.getApplication()
+        val startIntent = Intent(app, UsbLinkForegroundService::class.java)
+            .setAction(UsbLinkForegroundService.ACTION_START_WIFI_SESSION)
+            .putExtra(UsbLinkForegroundService.EXTRA_WIFI_TARGET_NAME, "Android_2a6d")
+        val controller = Robolectric.buildService(UsbLinkForegroundService::class.java, startIntent).create()
+        var capturedListener: dev.aurolink.app.wifi.WifiDirectConnector.Listener? = null
+        try {
+            mockConstruction(dev.aurolink.app.wifi.WifiDirectConnector::class.java) { mockConn, ctx ->
+                capturedListener = ctx.arguments()[4] as dev.aurolink.app.wifi.WifiDirectConnector.Listener
+                org.mockito.Mockito.`when`(mockConn.start()).thenReturn(true)
+            }.use { construction ->
+                controller.startCommand(0, 1)
+                capturedListener!!.onFailed("Wi-Fi выключен")
+
+                shadowOf(Looper.getMainLooper()).idleFor(15, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(1, construction.constructed().size)
+                assertEquals(ConnectionPhase.ERROR, ConnectionStateHolder.snapshot.phase)
+            }
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun `onCarReachable does not persist car IP before CarHello confirms it`() {
+        val app = RuntimeEnvironment.getApplication()
+        androidx.preference.PreferenceManager.getDefaultSharedPreferences(app).edit().clear().commit()
+        val startIntent = Intent(app, UsbLinkForegroundService::class.java)
+            .setAction(UsbLinkForegroundService.ACTION_START_WIFI_SESSION)
+            .putExtra(UsbLinkForegroundService.EXTRA_WIFI_TARGET_NAME, "Android_2a6d")
+        val controller = Robolectric.buildService(UsbLinkForegroundService::class.java, startIntent).create()
+        var capturedListener: dev.aurolink.app.wifi.WifiDirectConnector.Listener? = null
+        try {
+            mockConstruction(dev.aurolink.app.wifi.WifiDirectConnector::class.java) { mockConn, ctx ->
+                capturedListener = ctx.arguments()[4] as dev.aurolink.app.wifi.WifiDirectConnector.Listener
+                org.mockito.Mockito.`when`(mockConn.start()).thenReturn(true)
+            }.use {
+                mockConstruction(dev.aurolink.app.link.CarSession::class.java) { mockSession, _ ->
+                    org.mockito.Mockito.`when`(mockSession.start()).thenReturn(true)
+                }.use {
+                    controller.startCommand(0, 1)
+                    capturedListener!!.onCarReachable(
+                        "192.168.49.41",
+                        java.net.InetAddress.getByName("192.168.49.1"),
+                        "Android_2a6d",
+                    )
+                    assertEquals(
+                        "Car IP must not be persisted before CarHello ANSWER confirms the host",
+                        null,
+                        dev.aurolink.app.settings.AppSettings.lastWifiCarIp(app),
+                    )
+                }
+            }
+        } finally {
+            controller.destroy()
+        }
+    }
+
     private fun startSniffer(microphoneGranted: Boolean) =
         Robolectric.buildService(
             UsbLinkForegroundService::class.java,

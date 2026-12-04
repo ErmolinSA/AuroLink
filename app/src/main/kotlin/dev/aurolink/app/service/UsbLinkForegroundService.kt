@@ -35,6 +35,7 @@ import dev.aurolink.app.diagnostics.DiagnosticLogger
 import dev.aurolink.app.diagnostics.UsbSnifferDiagnostic
 import dev.aurolink.app.settings.AppSettings
 import dev.aurolink.app.wifi.WifiDirectConnector
+import dev.aurolink.app.wifi.WifiReconnectPolicy
 import java.net.InetAddress
 
 /**
@@ -70,15 +71,28 @@ class UsbLinkForegroundService : Service() {
     // session callback, not in synchronous error-state notification listeners.
     // Capped and backed off so a permanently-dead link still gives
     // up instead of retrying forever.
+    private data class WifiSessionRequest(
+        val targetName: String?,
+        val targetAddress: String?,
+        val targetSn: String?,
+        val fromQr: Boolean,
+    )
+
     private var transportReconnectAttempts = 0
     private var transportReconnectRunnable: Runnable? = null
+    private var activeWifiRequest: WifiSessionRequest? = null
+    private var wifiReconnectAttempts = 0
+    private var wifiReconnectRunnable: Runnable? = null
     private var stopping = false
 
     private val stateListener: (ConnectionSnapshot) -> Unit = { snapshot ->
         val apply = {
             if (!stopping) {
                 updateNotification(snapshot)
-                if (snapshot.phase == ConnectionPhase.STREAMING) transportReconnectAttempts = 0
+                if (snapshot.phase == ConnectionPhase.STREAMING) {
+                    transportReconnectAttempts = 0
+                    wifiReconnectAttempts = 0
+                }
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -166,6 +180,8 @@ class UsbLinkForegroundService : Service() {
         }
         Log.i(TAG, "handleStart: ${intent.action} with accessory=${accessory.manufacturer}/${accessory.model}")
         serviceLogger.log("handleStart: ${intent.action} accessory=${accessory.manufacturer}/${accessory.model}")
+        cancelWifiReconnect()
+        activeWifiRequest = null
         wifiConnector?.stop(removeGroup = true)
         wifiConnector = null
         detachStopRunnable?.let { handler.removeCallbacks(it) }
@@ -248,6 +264,7 @@ class UsbLinkForegroundService : Service() {
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectRunnable = null
         transportReconnectAttempts = 0
+        cancelWifiReconnect()
         pendingAccessory = null
         stopping = false
 
@@ -293,27 +310,46 @@ class UsbLinkForegroundService : Service() {
         wifiConnector = null
         acquireWakeLock()
 
-        val initialDetail = if (targetName != null) {
-            "Поиск $targetName по Wi-Fi…"
+        val request = WifiSessionRequest(
+            targetName = targetName,
+            targetAddress = targetAddress,
+            targetSn = targetSn,
+            fromQr = isNewQrScan,
+        )
+        activeWifiRequest = request
+        startWifiConnector(request, attempt = 0)
+    }
+
+    private fun startWifiConnector(request: WifiSessionRequest, attempt: Int) {
+        val savedName = AppSettings.lastWifiCarName(this)
+        val sameSavedCar = request.targetName == null || request.targetName.equals(savedName, ignoreCase = true)
+        val rememberedIp = if (sameSavedCar) AppSettings.lastWifiCarIp(this) else null
+        val rememberedAddr = request.targetAddress ?: if (!request.fromQr && sameSavedCar) {
+            AppSettings.lastWifiCarAddress(this)
         } else {
-            "Поиск автомобиля по Wi-Fi…"
+            null
+        }
+        val initialDetail = when {
+            attempt > 0 -> "Переподключение по Wi-Fi (попытка $attempt)…"
+            request.targetName != null -> "Поиск ${request.targetName} по Wi-Fi…"
+            else -> "Поиск автомобиля по Wi-Fi…"
         }
         ConnectionStateHolder.update {
             it.copy(
                 phase = ConnectionPhase.RECONNECTING,
                 transportMode = TransportMode.WIFI,
                 accessoryManufacturer = "Wi-Fi",
-                accessoryModel = targetName ?: "CarbitLink",
+                accessoryModel = request.targetName ?: "CarbitLink",
                 lastError = null,
-                reconnectAttempts = 0,
+                reconnectAttempts = attempt,
                 statusDetail = initialDetail,
             )
         }
 
         val connector = WifiDirectConnector(
             context = this,
-            targetName = targetName,
-            rememberedAddress = targetAddress,
+            targetName = request.targetName,
+            rememberedAddress = rememberedAddr,
             logger = wifiLogger,
             listener = object : WifiDirectConnector.Listener {
                 override fun onStatusUpdate(detail: String) {
@@ -323,12 +359,16 @@ class UsbLinkForegroundService : Service() {
 
                 override fun onPeerConnected(peerName: String, peerAddress: String?) {
                     AppSettings.saveLastWifiCar(this@UsbLinkForegroundService, peerName, peerAddress)
+                    activeWifiRequest = activeWifiRequest?.copy(
+                        targetName = peerName,
+                        targetAddress = peerAddress ?: activeWifiRequest?.targetAddress,
+                    )
                 }
 
                 override fun onCarReachable(host: String, localAddress: InetAddress?, carName: String) {
                     if (stopping) return
                     AppSettings.saveLastWifiCar(this@UsbLinkForegroundService, carName, null)
-                    AppSettings.saveLastWifiCarIp(this@UsbLinkForegroundService, carName, host)
+                    activeWifiRequest = activeWifiRequest?.copy(targetName = carName)
                     beginWifiSession(host, localAddress, carName)
                 }
 
@@ -336,8 +376,8 @@ class UsbLinkForegroundService : Service() {
                     if (stopping) return
                     wifiLogger.log("Wi-Fi Direct group lost -- stopping Wi-Fi session")
                     if (session != null) {
-                        session?.stop()
-                    } else {
+                        session?.stop("Wi-Fi Direct group lost")
+                    } else if (!scheduleWifiReconnect("Wi-Fi Direct group lost", groupLost = true)) {
                         stopSelfCleanly(resetToDisconnected = true, removeWifiGroup = false)
                     }
                 }
@@ -345,6 +385,7 @@ class UsbLinkForegroundService : Service() {
                 override fun onFailed(reason: String) {
                     if (stopping) return
                     wifiLogger.log("Wi-Fi Direct failed: $reason")
+                    if (scheduleWifiReconnect(reason, groupLost = false)) return
                     ConnectionStateHolder.update {
                         it.copy(
                             phase = ConnectionPhase.ERROR,
@@ -360,8 +401,55 @@ class UsbLinkForegroundService : Service() {
         )
         wifiConnector = connector
         if (!connector.start()) {
-            wifiConnector = null
+            if (wifiConnector === connector) wifiConnector = null
         }
+    }
+
+    private fun scheduleWifiReconnect(reason: String, groupLost: Boolean = false): Boolean {
+        val request = activeWifiRequest
+        if (!WifiReconnectPolicy.shouldReconnect(
+                reason = reason,
+                stopping = stopping,
+                hasTarget = request != null,
+                attemptSoFar = wifiReconnectAttempts,
+                groupLost = groupLost,
+            )
+        ) {
+            return false
+        }
+        val nextAttempt = ++wifiReconnectAttempts
+        val delayMs = WifiReconnectPolicy.backoffDelayMs(nextAttempt)
+        serviceLogger.log("scheduleWifiReconnect: attempt=$nextAttempt/${WifiReconnectPolicy.MAX_ATTEMPTS} in ${delayMs}ms (reason=$reason)")
+        wifiConnector?.stop(removeGroup = !groupLost)
+        wifiConnector = null
+        session?.stop()
+        session = null
+        wifiReconnectRunnable?.let { handler.removeCallbacks(it) }
+        ConnectionStateHolder.update {
+            it.copy(
+                phase = ConnectionPhase.RECONNECTING,
+                transportMode = TransportMode.WIFI,
+                reconnectAttempts = nextAttempt,
+                lastError = null,
+                statusDetail = "Переподключение по Wi-Fi (попытка $nextAttempt)…",
+            )
+        }
+        val runnable = Runnable {
+            wifiReconnectRunnable = null
+            val currentRequest = activeWifiRequest
+            if (!stopping && currentRequest != null) {
+                startWifiConnector(currentRequest, attempt = nextAttempt)
+            }
+        }
+        wifiReconnectRunnable = runnable
+        handler.postDelayed(runnable, delayMs)
+        return true
+    }
+
+    private fun cancelWifiReconnect() {
+        wifiReconnectRunnable?.let { handler.removeCallbacks(it) }
+        wifiReconnectRunnable = null
+        wifiReconnectAttempts = 0
     }
 
     private fun beginWifiSession(host: String, localAddress: InetAddress?, carName: String) {
@@ -372,16 +460,24 @@ class UsbLinkForegroundService : Service() {
             context = this,
             accessory = null,
             phone = phoneActions,
+            wifiTarget = CarSession.WifiTarget(host, localAddress, carName),
+            onWifiConfirmed = { confirmedName, confirmedHost ->
+                AppSettings.saveLastWifiCarIp(this@UsbLinkForegroundService, confirmedName, confirmedHost)
+            },
             onEnded = { reason ->
                 handler.post {
                     if (session !== s) return@post
                     Log.i(TAG, "Wi-Fi session ended: $reason")
                     serviceLogger.log("Wi-Fi session ended: $reason")
                     session = null
-                    stopSelfCleanly(resetToDisconnected = reason == "stopped by user", removeWifiGroup = true)
+                    if (WifiReconnectPolicy.shouldClearCachedIp(reason)) {
+                        AppSettings.clearLastWifiCarIp(this@UsbLinkForegroundService)
+                    }
+                    if (!scheduleWifiReconnect(reason, groupLost = reason == "Wi-Fi Direct group lost")) {
+                        stopSelfCleanly(resetToDisconnected = reason == "stopped by user", removeWifiGroup = true)
+                    }
                 }
             },
-            wifiTarget = CarSession.WifiTarget(host, localAddress, carName),
         )
         session = s
         if (!s.start()) {
@@ -560,6 +656,8 @@ class UsbLinkForegroundService : Service() {
         stopping = true
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectRunnable = null
+        cancelWifiReconnect()
+        activeWifiRequest = null
         wifiConnector?.stop(removeGroup = false)
         wifiConnector = null
         session?.stop()
@@ -642,6 +740,8 @@ class UsbLinkForegroundService : Service() {
         stopping = true
         transportReconnectRunnable?.let { handler.removeCallbacks(it) }
         transportReconnectRunnable = null
+        cancelWifiReconnect()
+        activeWifiRequest = null
         pendingProjection = null
         wifiConnector?.stop(removeGroup = removeWifiGroup)
         wifiConnector = null

@@ -242,7 +242,10 @@ class CarSession(
     }
 
     private fun startWifi(target: WifiTarget): Boolean {
-        logger.log("Starting Wi-Fi session to ${target.deviceName} (${target.host}, local=${target.localAddress?.hostAddress})")
+        logger.log(
+            "Starting Wi-Fi session to ${target.deviceName} (${target.host}, " +
+                "local=${target.localAddress?.hostAddress}, ${dev.aurolink.app.wifi.WifiNetworkDiagnostics.summarizeActiveNetworks(context)})",
+        )
         if (AppSettings.debugMode(context)) {
             logger.log("Debug mode active -- Wi-Fi session startup snapshot:\n${DiagnosticLogger.buildDiagnosticSnapshot(context)}")
         }
@@ -256,7 +259,7 @@ class CarSession(
                 accessoryModel = target.deviceName,
                 lastError = null,
                 reconnectAttempts = 0,
-                statusDetail = null,
+                statusDetail = "Подключение к ${target.deviceName}…",
             )
         }
         features.start()
@@ -280,15 +283,25 @@ class CarSession(
                 host = target.host,
                 localAddress = target.localAddress,
                 logger = logger,
+                networkBinder = { socket ->
+                    dev.aurolink.app.wifi.WifiNetworkDiagnostics.bindSocketToP2pNetwork(
+                        context = context,
+                        socket = socket,
+                        localAddress = target.localAddress,
+                        logger = logger,
+                    )
+                },
                 cancelHandle = cancelHandle,
                 isCancelled = { released },
                 hasCarConnected = { sock.acceptedConnections > 0 },
             )
             logger.log("Wi-Fi CarHello finished: ok=$helloOk accepted=${sock.acceptedConnections}")
             if (!released && (helloOk || sock.acceptedConnections > 0)) {
+                ConnectionStateHolder.update { it.copy(statusDetail = null) }
                 runCatching { onWifiConfirmed?.invoke(target.deviceName, target.host) }
             }
-            val deadline = SystemClock.elapsedRealtime() + WIFI_CONNECT_BACK_TIMEOUT_MS
+            val connectBackBudgetMs = if (helloOk) WIFI_CONNECT_BACK_TIMEOUT_MS else WIFI_FAILED_HELLO_GRACE_MS
+            val deadline = SystemClock.elapsedRealtime() + connectBackBudgetMs
             while (!released && sock.acceptedConnections == 0 && SystemClock.elapsedRealtime() < deadline) {
                 try {
                     Thread.sleep(250L)
@@ -297,6 +310,7 @@ class CarSession(
                 }
             }
             if (!released && sock.acceptedConnections > 0 && !helloOk) {
+                ConnectionStateHolder.update { it.copy(statusDetail = null) }
                 runCatching { onWifiConfirmed?.invoke(target.deviceName, target.host) }
             }
             if (!released && sock.acceptedConnections == 0) {
@@ -1420,6 +1434,7 @@ class CarSession(
         private const val BITRATE_ADAPT_LOG_REPEAT_RATIO = 0.03f
         private const val DEBUG_TELEMETRY_INTERVAL_MS = 5_000L
         private const val WIFI_CONNECT_BACK_TIMEOUT_MS = 12_000L
+        private const val WIFI_FAILED_HELLO_GRACE_MS = 2_000L
 
         // AA's head unit server never answers again after a connection we close, so probe by bind, not connect.
         internal fun isListening(port: Int): Boolean = runCatching {

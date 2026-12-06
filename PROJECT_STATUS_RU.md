@@ -1,6 +1,6 @@
-# AuroLink — архивная заметка (актуально на 2026-12-04: v0.0.2-beta)
+# AuroLink — архивная заметка (актуально на 2026-12-06: v0.0.3-beta)
 
-> **Актуальный статус:** проект перенесён в `D:\AuroLink`, опубликован на `https://github.com/ErmolinSA/AuroLink`, пакет `dev.aurolink.app`, актуальная версия **`v0.0.2-beta`** (`versionCode = 16`, USB-AOA + Wi-Fi Direct QR). Ниже сохранён исторический лог ранней сборки `1.1.0`.
+> **Актуальный статус:** проект перенесён в `D:\AuroLink`, опубликован на `https://github.com/ErmolinSA/AuroLink`, пакет `dev.aurolink.app`, актуальная версия **`v0.0.3-beta`** (`versionCode = 17`, USB-AOA + Wi-Fi Direct QR). Ниже сохранён исторический лог ранней сборки `1.1.0`.
 
 ## 1. Что это за проект
 

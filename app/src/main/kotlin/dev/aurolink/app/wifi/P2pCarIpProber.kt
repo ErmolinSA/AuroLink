@@ -24,14 +24,15 @@ class P2pCarIpProber(
     private val preferredHost: String?,
     private val port: Int = CarHello.PORT,
     private val logger: DiagnosticLogger?,
-    private val initialDelayMs: Long = 1_200L,
-    private val fullScanDelayMs: Long = 3_500L,
+    private val initialDelayMs: Long = DEFAULT_INITIAL_DELAY_MS,
+    private val fullScanDelayMs: Long = DEFAULT_FULL_SCAN_DELAY_MS,
     private val passRetryDelayMs: Long = 1_500L,
     private val maxPasses: Int = 2,
     private val workerCount: Int = DEFAULT_WORKER_COUNT,
     private val connectTimeoutMs: Int = 250,
     private val preferredTimeoutMs: Int = 450,
     private val candidatesOverride: List<String>? = null,
+    private val networkBinder: ((Socket) -> Boolean)? = null,
     private val onFound: (String) -> Unit,
 ) {
     private val stopped = AtomicBoolean(false)
@@ -136,6 +137,7 @@ class P2pCarIpProber(
         val socket = Socket()
         activeSockets.add(socket)
         return try {
+            runCatching { networkBinder?.invoke(socket) }
             socket.bind(InetSocketAddress(localAddress, 0))
             socket.connect(InetSocketAddress(host, port), timeoutMs)
             true
@@ -161,6 +163,8 @@ class P2pCarIpProber(
 
     companion object {
         const val DEFAULT_WORKER_COUNT = 10
+        const val DEFAULT_INITIAL_DELAY_MS = 4_000L
+        const val DEFAULT_FULL_SCAN_DELAY_MS = 6_000L
 
         fun buildCandidates(localHost: String, preferredHost: String? = null): List<String> {
             val octets = P2pMdnsQuerier.parseIpv4(localHost) ?: return emptyList()

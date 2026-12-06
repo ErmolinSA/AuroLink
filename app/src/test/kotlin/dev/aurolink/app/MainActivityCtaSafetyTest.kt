@@ -157,6 +157,27 @@ class MainActivityCtaSafetyTest {
         }
     }
 
+    @Test
+    fun `displays statusDetail during ATTACHED phase when Wi-Fi handshake is in progress`() {
+        ConnectionStateHolder.update {
+            it.copy(
+                phase = ConnectionPhase.ATTACHED,
+                transportMode = TransportMode.WIFI,
+                statusDetail = "Подключение к Android_2a6d…",
+            )
+        }
+        val controller = buildActivity()
+        try {
+            val activity = controller.get()
+            val subtitleView = MainActivity::class.java.getDeclaredField("statusSubtitleView")
+                .apply { isAccessible = true }
+                .get(activity) as TextView
+            assertEquals("Подключение к Android_2a6d…", subtitleView.text.toString())
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
     private fun buildActivity(): org.robolectric.android.controller.ActivityController<MainActivity> {
         val controller = Robolectric.buildActivity(MainActivity::class.java, Intent())
         controller.get().getPreferences(android.content.Context.MODE_PRIVATE).edit()

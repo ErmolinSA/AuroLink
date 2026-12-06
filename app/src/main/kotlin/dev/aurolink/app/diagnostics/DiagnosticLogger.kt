@@ -453,6 +453,7 @@ class DiagnosticLogger(
                 appendLine("huSafety: ${PassthroughCircuitBreaker.statusSummary(appCtx)}")
                 appendLine("--- READINESS & AUDIO ---")
                 appendLine("permissions: accessibility=$a11y batteryExempt=$battery mic=$mic notifications=$notify wifiDirect=$wifiDirectPerm")
+                appendLine("network: ${dev.aurolink.app.wifi.WifiNetworkDiagnostics.summarizeActiveNetworks(appCtx)}")
                 appendLine("btAudioOutputs: $btOutputs")
                 appendLine("--- SETTINGS ---")
                 appendLine("debugMode=${AppSettings.debugMode(appCtx)} verboseLogging=${AppSettings.verboseLogging(appCtx)} debugOverlay=${AppSettings.debugOverlay(appCtx)} autoSaveCrash=${AppSettings.autoSaveCrashLog(appCtx)}")

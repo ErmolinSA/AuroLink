@@ -382,6 +382,57 @@ class UsbLinkForegroundServiceTest {
         }
     }
 
+    @Test
+    fun `Wi-Fi group-formed network failure with active VPN surfaces explicit VPN error after 1 retry`() {
+        val app = RuntimeEnvironment.getApplication()
+        val cm = app.getSystemService(android.net.ConnectivityManager::class.java)
+        val shadowCm = shadowOf(cm)
+        val vpnNet = org.robolectric.shadows.ShadowNetwork.newInstance(501)
+        val vpnCaps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance()
+        shadowOf(vpnCaps).addTransportType(android.net.NetworkCapabilities.TRANSPORT_VPN)
+        @Suppress("DEPRECATION")
+        val vpnInfo = org.robolectric.shadows.ShadowNetworkInfo.newInstance(
+            android.net.NetworkInfo.DetailedState.CONNECTED,
+            android.net.ConnectivityManager.TYPE_VPN,
+            0,
+            true,
+            android.net.NetworkInfo.State.CONNECTED,
+        )
+        shadowCm.addNetwork(vpnNet, vpnInfo)
+        shadowCm.setNetworkCapabilities(vpnNet, vpnCaps)
+
+        val startIntent = Intent(app, UsbLinkForegroundService::class.java)
+            .setAction(UsbLinkForegroundService.ACTION_START_WIFI_SESSION)
+            .putExtra(UsbLinkForegroundService.EXTRA_WIFI_TARGET_NAME, "Android_2a6d")
+        val controller = Robolectric.buildService(UsbLinkForegroundService::class.java, startIntent).create()
+        var capturedListener: dev.aurolink.app.wifi.WifiDirectConnector.Listener? = null
+        try {
+            mockConstruction(dev.aurolink.app.wifi.WifiDirectConnector::class.java) { mockConn, ctx ->
+                capturedListener = ctx.arguments()[4] as dev.aurolink.app.wifi.WifiDirectConnector.Listener
+                org.mockito.Mockito.`when`(mockConn.start()).thenReturn(true)
+            }.use { construction ->
+                controller.startCommand(0, 1)
+                val groupTimeoutReason = "Wi-Fi группа с Android_2a6d создана, но магнитола не ответила по сети."
+                // First failure allows 1 retry (attempt 1)
+                capturedListener!!.onFailed(groupTimeoutReason)
+                assertEquals(ConnectionPhase.RECONNECTING, ConnectionStateHolder.snapshot.phase)
+                shadowOf(Looper.getMainLooper()).idleFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(2, construction.constructed().size)
+
+                // Second failure while VPN is still active stops and tells user about VPN!
+                capturedListener!!.onFailed(groupTimeoutReason)
+                assertEquals(ConnectionPhase.ERROR, ConnectionStateHolder.snapshot.phase)
+                assertEquals(
+                    dev.aurolink.app.wifi.WifiNetworkDiagnostics.vpnBlockedWifiErrorMessage(),
+                    ConnectionStateHolder.snapshot.lastError,
+                )
+            }
+        } finally {
+            shadowCm.clearAllNetworks()
+            controller.destroy()
+        }
+    }
+
     private fun startSniffer(microphoneGranted: Boolean) =
         Robolectric.buildService(
             UsbLinkForegroundService::class.java,

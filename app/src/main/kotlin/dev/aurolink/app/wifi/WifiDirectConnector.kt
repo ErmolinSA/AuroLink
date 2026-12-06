@@ -123,6 +123,7 @@ class WifiDirectConnector(
     private var p2pDiscoveryLocalHost: String? = null
     private var groupResetAttempted = false
     private var staleResetInProgress = false
+    private var busyCancelAttempted = false
 
     private val seenDevices = HashMap<String, WifiP2pDevice>()
     private var receiverRegistered = false
@@ -157,16 +158,49 @@ class WifiDirectConnector(
         }
     }
 
-    private val rescanRunnable = object : Runnable {
+    private val rescanRunnable: Runnable = object : Runnable {
         override fun run() {
             if (!scanning || closed || carReported || groupFormed) return
+            val self = this
             val ch = channel ?: return
             runCatching {
-                manager?.discoverPeers(ch, loggedAction("discoverPeers"))
+                manager?.discoverPeers(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        logger.log("Wi-Fi discoverPeers: ok")
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        logger.log("Wi-Fi discoverPeers failed: reason=$reason")
+                        if (reason == WifiP2pManager.BUSY &&
+                            !closed && !carReported && !groupFormed &&
+                            connectingAddress == null && !busyCancelAttempted
+                        ) {
+                            busyCancelAttempted = true
+                            logger.log("Wi-Fi discoverPeers BUSY -- cancelling stale P2P connect invitation")
+                            runCatching {
+                                manager.cancelConnect(ch, object : WifiP2pManager.ActionListener {
+                                    override fun onSuccess() {
+                                        logger.log("Wi-Fi cancelConnect(busy-recovery): ok")
+                                        if (!closed && !carReported && !groupFormed && scanning) {
+                                            main.removeCallbacks(self)
+                                            main.postDelayed(self, BUSY_RECOVERY_RETRY_MS)
+                                        }
+                                    }
+
+                                    override fun onFailure(cancelReason: Int) {
+                                        logger.log("Wi-Fi cancelConnect(busy-recovery) failed: reason=$cancelReason")
+                                    }
+                                })
+                            }.onFailure {
+                                logger.log("Wi-Fi cancelConnect(busy-recovery) threw: ${it.message}")
+                            }
+                        }
+                    }
+                })
             }.onFailure {
                 logger.log("discoverPeers threw: ${it.message}")
             }
-            main.postDelayed(this, RESCAN_INTERVAL_MS)
+            main.postDelayed(self, RESCAN_INTERVAL_MS)
         }
     }
 
@@ -208,8 +242,7 @@ class WifiDirectConnector(
                 scanning = true
                 main.removeCallbacks(rescanRunnable)
                 rescanRunnable.run()
-                main.removeCallbacks(discoveryTimeoutRunnable)
-                main.postDelayed(discoveryTimeoutRunnable, POST_RESET_TIMEOUT_MS)
+                rescheduleDiscoveryTimeout(POST_RESET_TIMEOUT_MS)
             }
         }
         runCatching {
@@ -308,12 +341,20 @@ class WifiDirectConnector(
         startMdnsDiscovery()
         scanning = true
         rescanRunnable.run()
-        main.postDelayed(discoveryTimeoutRunnable, DISCOVERY_TIMEOUT_MS)
+        rescheduleDiscoveryTimeout(DISCOVERY_TIMEOUT_MS)
         return true
+    }
+
+    private fun rescheduleDiscoveryTimeout(delayMs: Long) {
+        main.removeCallbacks(discoveryTimeoutRunnable)
+        if (!closed && !carReported) {
+            main.postDelayed(discoveryTimeoutRunnable, delayMs)
+        }
     }
 
     fun stop(removeGroup: Boolean = false) {
         if (closed) return
+        val hadPendingConnect = connectingAddress != null && !groupFormed
         closed = true
         scanning = false
         main.removeCallbacks(rescanRunnable)
@@ -329,13 +370,31 @@ class WifiDirectConnector(
         val ch = channel
         channel = null
         if (ch == null) return
-        if (removeGroup) {
-            val channelClosed = AtomicBoolean(false)
-            val closeChannel = {
-                if (channelClosed.compareAndSet(false, true) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    runCatching { ch.close() }
-                }
+        val channelClosed = AtomicBoolean(false)
+        val closeChannel = {
+            if (channelClosed.compareAndSet(false, true) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                runCatching { ch.close() }
             }
+        }
+        if (hadPendingConnect) {
+            runCatching {
+                manager?.cancelConnect(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        logger.log("Wi-Fi cancelConnect: ok")
+                        closeChannel()
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        logger.log("Wi-Fi cancelConnect failed: reason=$reason")
+                        closeChannel()
+                    }
+                })
+            }.onFailure {
+                logger.log("Wi-Fi cancelConnect threw: ${it.message}")
+                closeChannel()
+            }
+            main.postDelayed({ closeChannel() }, REMOVE_GROUP_CLOSE_FALLBACK_MS)
+        } else if (removeGroup) {
             runCatching {
                 manager?.removeGroup(ch, object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
@@ -353,8 +412,8 @@ class WifiDirectConnector(
                 closeChannel()
             }
             main.postDelayed({ closeChannel() }, REMOVE_GROUP_CLOSE_FALLBACK_MS)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            runCatching { ch.close() }
+        } else {
+            closeChannel()
         }
     }
 
@@ -390,6 +449,7 @@ class WifiDirectConnector(
         connectedPeerName = peer.name
         scanning = false
         main.removeCallbacks(rescanRunnable)
+        rescheduleDiscoveryTimeout(CONNECT_STAGE_TIMEOUT_MS)
         val config = WifiP2pConfig().apply {
             deviceAddress = peer.address
             groupOwnerIntent = 0 // least inclined to become GO; prefers head unit as Group Owner
@@ -504,6 +564,7 @@ class WifiDirectConnector(
         // and launch active p2p-bound mDNS + TCP 10930 discovery in parallel.
         p2pDiscoveryStarted = true
         p2pDiscoveryLocalHost = localHost
+        rescheduleDiscoveryTimeout(GROUP_IP_DISCOVERY_TIMEOUT_MS)
         listener.onStatusUpdate("Поиск IP магнитолы в Wi-Fi группе…")
         restartMdnsDiscovery()
         if (localP2p != null) {
@@ -550,6 +611,9 @@ class WifiDirectConnector(
             localAddress = localP2p,
             preferredHost = rememberedIp,
             logger = logger,
+            networkBinder = { socket ->
+                WifiNetworkDiagnostics.bindSocketToP2pNetwork(appCtx, socket, localP2p, logger)
+            },
             onFound = { host ->
                 main.post {
                     reportCarReachable(
@@ -690,15 +754,13 @@ class WifiDirectConnector(
         listener.onCarReachable(host, localAddress, carName)
     }
 
-    private fun loggedAction(action: String) = object : WifiP2pManager.ActionListener {
-        override fun onSuccess() = logger.log("Wi-Fi $action: ok")
-        override fun onFailure(reason: Int) = logger.log("Wi-Fi $action failed: reason=$reason")
-    }
-
     companion object {
         private const val EASYCONN_MDNS_TYPE = "_EasyConn._tcp."
         private const val RESCAN_INTERVAL_MS = 6_000L
+        private const val BUSY_RECOVERY_RETRY_MS = 1_500L
         private const val DISCOVERY_TIMEOUT_MS = 45_000L
+        private const val CONNECT_STAGE_TIMEOUT_MS = 25_000L
+        private const val GROUP_IP_DISCOVERY_TIMEOUT_MS = 30_000L
         private const val POST_RESET_TIMEOUT_MS = 30_000L
         private const val P2P_IFACE_RETRY_MS = 500L
         private const val STALE_PREEXISTING_GROUP_RESET_MS = 8_000L

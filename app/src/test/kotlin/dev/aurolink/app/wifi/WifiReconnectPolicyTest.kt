@@ -96,4 +96,29 @@ class WifiReconnectPolicyTest {
         assertFalse(WifiReconnectPolicy.shouldClearCachedIp("Wi-Fi Direct group lost"))
         assertFalse(WifiReconnectPolicy.shouldClearCachedIp("stopped by user"))
     }
+
+    @Test
+    fun `caps retries to 1 attempt on CarHello or group-formed failure when VPN is active`() {
+        val reason = "Wi-Fi: CarHello on 192.168.49.41:10930 failed"
+        assertTrue(
+            "Should still allow 1 quick retry in case user excluded AuroLink in VPN",
+            WifiReconnectPolicy.shouldReconnect(
+                reason = reason,
+                stopping = false,
+                hasTarget = true,
+                attemptSoFar = 0,
+                vpnActive = true,
+            ),
+        )
+        assertFalse(
+            "Should stop after 1 retry when VPN is active so user immediately sees VPN guidance",
+            WifiReconnectPolicy.shouldReconnect(
+                reason = reason,
+                stopping = false,
+                hasTarget = true,
+                attemptSoFar = 1,
+                vpnActive = true,
+            ),
+        )
+    }
 }

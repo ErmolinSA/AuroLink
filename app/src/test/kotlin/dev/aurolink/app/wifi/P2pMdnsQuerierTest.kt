@@ -109,6 +109,48 @@ class P2pMdnsQuerierTest {
     }
 
     @Test
+    fun `rejects mDNS response from off-subnet sender even when A record matches P2P subnet`() {
+        val packet = buildEasyConnResponse(
+            serviceName = "EasyConn",
+            targetHost = "Android_2a6d.local",
+            port = 10930,
+            ipv4 = byteArrayOf(192.toByte(), 168.toByte(), 49, 41),
+        )
+        // Reproduces real-car log: packet arrived over another interface (192.168.225.218)
+        // advertising a cached 192.168.49.41 A-record before p2p-wlan0-0 was ready.
+        assertNull(
+            "Must ignore mDNS response whose sender IP is outside the active P2P /24 subnet",
+            P2pMdnsQuerier.parseResponse(
+                data = packet,
+                length = packet.size,
+                senderHost = "192.168.225.218",
+                localP2pHost = "192.168.49.1",
+            ),
+        )
+    }
+
+    @Test
+    fun `parses TXT ip and packagename records when A record is omitted`() {
+        val packet = buildEasyConnResponse(
+            serviceName = "EasyConn",
+            targetHost = "Android_2a6d.local",
+            port = 10930,
+            ipv4 = null,
+            txtEntries = listOf("ip=192.168.49.41", "packagename=net.easyconn.carman.wws"),
+        )
+        val parsed = P2pMdnsQuerier.parseResponse(
+            data = packet,
+            length = packet.size,
+            senderHost = "192.168.49.50",
+            localP2pHost = "192.168.49.1",
+        )
+        assertNotNull(parsed)
+        assertEquals("192.168.49.41", parsed!!.host)
+        assertEquals(10930, parsed.port)
+        assertEquals("net.easyconn.carman.wws", parsed.packageName)
+    }
+
+    @Test
     fun `active UDP querier resolves service from live responder`() {
         val responder = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
         val responderPort = responder.localPort
@@ -162,10 +204,11 @@ class P2pMdnsQuerierTest {
         targetHost: String,
         port: Int,
         ipv4: ByteArray?,
+        txtEntries: List<String> = emptyList(),
     ): ByteArray {
         val out = ByteArrayOutputStream()
         val d = DataOutputStream(out)
-        val arCount = if (ipv4 != null) 2 else 1
+        val arCount = 1 + (if (ipv4 != null) 1 else 0) + (if (txtEntries.isNotEmpty()) 1 else 0)
         // Header: QR=1, AA=1 (0x8400), QD=0, AN=1, NS=0, AR=arCount
         d.writeShort(0x0000)
         d.writeShort(0x8400)
@@ -215,6 +258,23 @@ class P2pMdnsQuerierTest {
             d.writeInt(120)
             d.writeShort(4)
             d.write(ipv4)
+        }
+
+        // Additional 3: TXT <instance> -> length-prefixed key=value entries
+        if (txtEntries.isNotEmpty()) {
+            d.writeShort(0xC000 or instanceOffset)
+            d.writeShort(16) // TXT
+            d.writeShort(1)
+            d.writeInt(120)
+            val txtRdata = ByteArrayOutputStream().also { buf ->
+                for (entry in txtEntries) {
+                    val b = entry.toByteArray(Charsets.UTF_8)
+                    buf.write(b.size)
+                    buf.write(b)
+                }
+            }.toByteArray()
+            d.writeShort(txtRdata.size)
+            d.write(txtRdata)
         }
         return out.toByteArray()
     }

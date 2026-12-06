@@ -37,6 +37,7 @@ class P2pMdnsQuerier(
         val host: String,
         val port: Int,
         val serviceName: String,
+        val packageName: String? = null,
     )
 
     private val stopped = AtomicBoolean(false)
@@ -153,7 +154,8 @@ class P2pMdnsQuerier(
             val senderHost = packet.address?.hostAddress
             val resolved = parseResponse(packet.data, packet.length, senderHost, localHost, serviceType)
             if (resolved != null && delivered.compareAndSet(false, true)) {
-                logger?.log("P2P mDNS resolved '${resolved.serviceName}' -> ${resolved.host}:${resolved.port} (sender=$senderHost)")
+                val pkgSuffix = resolved.packageName?.let { " pkg=$it" }.orEmpty()
+                logger?.log("P2P mDNS resolved '${resolved.serviceName}' -> ${resolved.host}:${resolved.port} (sender=$senderHost$pkgSuffix)")
                 onResolved(resolved)
                 stop()
                 break
@@ -167,6 +169,7 @@ class P2pMdnsQuerier(
         const val MDNS_PORT = 5353
         private const val DNS_TYPE_A = 1
         private const val DNS_TYPE_PTR = 12
+        private const val DNS_TYPE_TXT = 16
         private const val DNS_TYPE_SRV = 33
         private const val DNS_CLASS_IN = 1
         private const val DNS_CLASS_QU = 0x8001
@@ -200,6 +203,12 @@ class P2pMdnsQuerier(
             expectedServiceType: String = EASYCONN_SERVICE_TYPE,
         ): ResolvedService? {
             if (length < 12 || length > data.size) return null
+            if (!localP2pHost.isNullOrBlank() &&
+                !senderHost.isNullOrBlank() &&
+                !isAcceptableP2pPeerIp(senderHost, localP2pHost)
+            ) {
+                return null
+            }
             val flags = readU16(data, 2)
             val isResponse = (flags and 0x8000) != 0
             val rcode = flags and 0x000F
@@ -223,6 +232,8 @@ class P2pMdnsQuerier(
             val ptrInstances = mutableListOf<String>()
             val srvRecords = mutableListOf<SrvRecord>()
             val aRecords = mutableMapOf<String, String>()
+            val txtIps = mutableListOf<String>()
+            var txtPackageName: String? = null
 
             repeat(totalRecords) {
                 val (rrName, afterName) = readName(data, length, offset) ?: return null
@@ -266,6 +277,23 @@ class P2pMdnsQuerier(
                             aRecords[normalizedName] = ip
                         }
                     }
+                    DNS_TYPE_TXT -> {
+                        if (normalizedName.endsWith(".$normalizedType") ||
+                            ptrInstances.any { it.equals(rrName.trim('.'), ignoreCase = true) }
+                        ) {
+                            for (entry in readTxtEntries(data, rdataStart, rdLength)) {
+                                val eq = entry.indexOf('=')
+                                if (eq <= 0) continue
+                                val key = entry.substring(0, eq).trim().lowercase(Locale.US)
+                                val value = entry.substring(eq + 1).trim()
+                                if (value.isEmpty()) continue
+                                when (key) {
+                                    "ip" -> if (isValidIpv4(value)) txtIps += value
+                                    "packagename" -> if (txtPackageName == null) txtPackageName = value
+                                }
+                            }
+                        }
+                    }
                 }
                 offset = rdataStart + rdLength
             }
@@ -284,6 +312,7 @@ class P2pMdnsQuerier(
             val candidateIps = buildList {
                 chosenSrv?.targetHost?.lowercase(Locale.US)?.let { aRecords[it]?.let(::add) }
                 aRecords.values.forEach(::add)
+                txtIps.forEach(::add)
                 if (!senderHost.isNullOrBlank()) add(senderHost)
             }.distinct()
 
@@ -291,7 +320,12 @@ class P2pMdnsQuerier(
                 candidate != localP2pHost && isAcceptableP2pPeerIp(candidate, localP2pHost)
             } ?: return null
 
-            return ResolvedService(host = matchingIp, port = port, serviceName = serviceName)
+            return ResolvedService(
+                host = matchingIp,
+                port = port,
+                serviceName = serviceName,
+                packageName = txtPackageName,
+            )
         }
 
         internal fun isAcceptableP2pPeerIp(candidateIp: String, localP2pHost: String?): Boolean {
@@ -323,6 +357,21 @@ class P2pMdnsQuerier(
 
         private fun readU16(data: ByteArray, offset: Int): Int =
             ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+
+        private fun readTxtEntries(data: ByteArray, start: Int, length: Int): List<String> {
+            val out = mutableListOf<String>()
+            var pos = start
+            val end = (start + length).coerceAtMost(data.size)
+            while (pos < end) {
+                val segLen = data[pos].toInt() and 0xFF
+                pos++
+                if (segLen == 0) continue
+                if (pos + segLen > end) break
+                out += String(data, pos, segLen, Charsets.UTF_8)
+                pos += segLen
+            }
+            return out
+        }
 
         private fun readName(data: ByteArray, length: Int, startOffset: Int): Pair<String, Int>? {
             val sb = StringBuilder()

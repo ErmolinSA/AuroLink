@@ -180,6 +180,63 @@ class WifiDirectConnectorTest {
         assertEquals(listOf("192.168.49.41"), env.reachableHosts)
     }
 
+    @Test
+    fun `stop cancels pending P2P connect invitation when group has not formed`() {
+        val env = createConnector(targetName = "Android_2a6d")
+        env.startConnector()
+        env.deliverPeerList("Android_2a6d", "a6:04:50:9a:76:1f", WifiP2pDevice.AVAILABLE)
+
+        // Timed out or stopped while connect() invitation is still in flight (groupFormed=false).
+        env.connector.stop(removeGroup = true)
+
+        verify(env.p2p, times(1)).cancelConnect(any(), any())
+    }
+
+    @Test
+    fun `extends discovery timeout when P2P group forms late in discovery window`() {
+        val env = createConnector(targetName = "Android_2a6d")
+        env.startConnector()
+
+        // Peer appears at 38s into the 45s initial discovery window, and group forms right after.
+        shadowOf(Looper.getMainLooper()).idleFor(38, TimeUnit.SECONDS)
+        env.deliverPeerList("Android_2a6d", "a6:04:50:9a:76:1f", WifiP2pDevice.AVAILABLE)
+        env.deliverConnectionInfo(groupFormed = true, isGroupOwner = true, ownerIp = "192.168.49.1", preExistingMatch = false)
+
+        // Advance 10 more seconds (48s total, past original 45s deadline): group must NOT be killed prematurely!
+        shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.SECONDS)
+
+        assertTrue(
+            "Expected newly formed group to get its own IP discovery budget instead of failing at 45s; got: ${env.failedReasons}",
+            env.failedReasons.isEmpty(),
+        )
+    }
+
+    @Test
+    fun `recovers from discoverPeers BUSY by cancelling stale P2P connect once`() {
+        val env = createConnector(targetName = "Android_2a6d")
+        var discoverCalls = 0
+        doAnswer { inv ->
+            discoverCalls++
+            val listener = inv.getArgument<WifiP2pManager.ActionListener>(1)
+            if (discoverCalls == 1) {
+                listener.onFailure(WifiP2pManager.BUSY)
+            } else {
+                listener.onSuccess()
+            }
+            null
+        }.`when`(env.p2p).discoverPeers(any(), any())
+        doAnswer { inv ->
+            inv.getArgument<WifiP2pManager.ActionListener>(1).onSuccess()
+            null
+        }.`when`(env.p2p).cancelConnect(any(), any())
+
+        env.startConnector()
+        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+
+        verify(env.p2p, times(1)).cancelConnect(any(), any())
+        verify(env.p2p, atLeast(2)).discoverPeers(any(), any())
+    }
+
     private class TestEnv(
         val connector: WifiDirectConnector,
         val p2p: WifiP2pManager,

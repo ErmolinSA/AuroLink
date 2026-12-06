@@ -318,7 +318,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, R.string.wifi_qr_wifi_off, Toast.LENGTH_LONG).show()
             return
         }
-        launchQrScanner()
+        confirmIfVpnActive { launchQrScanner() }
     }
 
     private fun startSavedWifiReconnect(savedName: String) {
@@ -332,12 +332,38 @@ class MainActivity : Activity() {
             Toast.makeText(this, R.string.wifi_qr_wifi_off, Toast.LENGTH_LONG).show()
             return
         }
-        startWifiSession(
-            targetName = savedName,
-            targetAddress = AppSettings.lastWifiCarAddress(this),
-            targetSn = null,
-            rawQr = null,
-        )
+        confirmIfVpnActive {
+            startWifiSession(
+                targetName = savedName,
+                targetAddress = AppSettings.lastWifiCarAddress(this),
+                targetSn = null,
+                rawQr = null,
+            )
+        }
+    }
+
+    private fun confirmIfVpnActive(onContinue: () -> Unit) {
+        if (!dev.aurolink.app.wifi.WifiNetworkDiagnostics.isVpnActive(this)) {
+            onContinue()
+            return
+        }
+        usbLogger.log("wifi: active VPN detected before Wi-Fi Direct start")
+        if (isDestroyed || isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.wifi_vpn_warning_title)
+            .setMessage(R.string.wifi_vpn_warning_message)
+            .setPositiveButton(R.string.wifi_vpn_open_settings) { _, _ ->
+                runCatching { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+                    .onFailure {
+                        runCatching { startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+                    }
+            }
+            .setNeutralButton(R.string.wifi_vpn_continue_anyway) { _, _ ->
+                usbLogger.log("wifi: user chose to continue despite active VPN")
+                onContinue()
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
     }
 
     private fun launchQrScanner() {
@@ -835,7 +861,8 @@ class MainActivity : Activity() {
         }
 
         statusSubtitleView?.text = when (snapshot.phase) {
-            ConnectionPhase.STREAMING, ConnectionPhase.ATTACHED -> getString(R.string.main_subtitle_active)
+            ConnectionPhase.STREAMING -> getString(R.string.main_subtitle_active)
+            ConnectionPhase.ATTACHED -> snapshot.statusDetail ?: getString(R.string.main_subtitle_active)
             ConnectionPhase.RECONNECTING -> snapshot.statusDetail
                 ?: getString(R.string.connection_reconnect_attempt, snapshot.reconnectAttempts.coerceAtLeast(1))
             ConnectionPhase.ERROR -> snapshot.lastError ?: getString(R.string.connection_unknown_error)

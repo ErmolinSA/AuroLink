@@ -77,4 +77,16 @@ class P2pCarIpProberTest {
             P2pCarIpProber.DEFAULT_WORKER_COUNT in 4..12,
         )
     }
+
+    @Test
+    fun `default initial and full scan delays leave room for mDNS before probing TCP 10930`() {
+        assertTrue(
+            "Expected initialDelayMs >= 3500ms so mDNS resolves cleanly before raw TCP probe, got ${P2pCarIpProber.DEFAULT_INITIAL_DELAY_MS}",
+            P2pCarIpProber.DEFAULT_INITIAL_DELAY_MS >= 3_500L,
+        )
+        assertTrue(
+            "Expected fullScanDelayMs >= 5000ms, got ${P2pCarIpProber.DEFAULT_FULL_SCAN_DELAY_MS}",
+            P2pCarIpProber.DEFAULT_FULL_SCAN_DELAY_MS >= 5_000L,
+        )
+    }
 }

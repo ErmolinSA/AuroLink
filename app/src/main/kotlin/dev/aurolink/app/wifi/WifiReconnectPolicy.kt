@@ -9,6 +9,7 @@ import java.util.Locale
 object WifiReconnectPolicy {
 
     const val MAX_ATTEMPTS = 5
+    const val MAX_ATTEMPTS_WITH_VPN = 1
     private const val BASE_DELAY_MS = 2_000L
     private const val MAX_DELAY_MS = 10_000L
 
@@ -56,9 +57,17 @@ object WifiReconnectPolicy {
         hasTarget: Boolean,
         attemptSoFar: Int,
         groupLost: Boolean = false,
+        vpnActive: Boolean = false,
     ): Boolean {
-        if (stopping || !hasTarget || attemptSoFar >= MAX_ATTEMPTS) return false
-        return when (classify(reason, groupLost)) {
+        if (stopping || !hasTarget) return false
+        val kind = classify(reason, groupLost)
+        val cap = if (vpnActive && isLikelyVpnBlocked(reason, vpnActive = true)) {
+            MAX_ATTEMPTS_WITH_VPN
+        } else {
+            MAX_ATTEMPTS
+        }
+        if (attemptSoFar >= cap) return false
+        return when (kind) {
             FailureKind.GROUP_LOST,
             FailureKind.SESSION_DROPPED,
             FailureKind.DISCOVERY_TIMEOUT -> true
@@ -67,6 +76,18 @@ object WifiReconnectPolicy {
             FailureKind.PERMISSION_MISSING,
             FailureKind.UNSUPPORTED -> false
         }
+    }
+
+    /**
+     * Returns true when a Wi-Fi Direct network/CarHello failure happened while a system VPN is
+     * active (on Android 14–17, VPN `tun0` commonly blackholes or resets `192.168.49.x` TCP).
+     */
+    fun isLikelyVpnBlocked(reason: String, vpnActive: Boolean): Boolean {
+        if (!vpnActive) return false
+        val lower = reason.lowercase(Locale.US)
+        return lower.contains("carhello") ||
+            lower.contains("connect back") ||
+            lower.contains("не ответила по сети")
     }
 
     /** Clears cached car IP when CarHello / TCP connect-back fails so next attempt rediscovers cleanly. */

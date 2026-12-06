@@ -253,7 +253,8 @@ class UsbLinkForegroundService : Service() {
         val rememberedIp = if (sameSavedCar) AppSettings.lastWifiCarIp(this) else null
         serviceLogger.log(
             "handleStartWifi: targetName='${targetName ?: "*"}' addr='${targetAddress ?: "-"}' " +
-                "ip='${rememberedIp ?: "-"}' sn='${targetSn ?: "-"}' fromQr=$isNewQrScan",
+                "ip='${rememberedIp ?: "-"}' sn='${targetSn ?: "-"}' fromQr=$isNewQrScan " +
+                dev.aurolink.app.wifi.WifiNetworkDiagnostics.summarizeActiveNetworks(this),
         )
         if (!rawQr.isNullOrBlank()) {
             wifiLogger.log("QR payload: ${dev.aurolink.app.wifi.CarbitQrParser.sanitizeForLog(rawQr)}")
@@ -386,11 +387,17 @@ class UsbLinkForegroundService : Service() {
                     if (stopping) return
                     wifiLogger.log("Wi-Fi Direct failed: $reason")
                     if (scheduleWifiReconnect(reason, groupLost = false)) return
+                    val vpnActive = dev.aurolink.app.wifi.WifiNetworkDiagnostics.isVpnActive(this@UsbLinkForegroundService)
+                    val displayError = if (WifiReconnectPolicy.isLikelyVpnBlocked(reason, vpnActive)) {
+                        dev.aurolink.app.wifi.WifiNetworkDiagnostics.vpnBlockedWifiErrorMessage()
+                    } else {
+                        reason
+                    }
                     ConnectionStateHolder.update {
                         it.copy(
                             phase = ConnectionPhase.ERROR,
                             transportMode = TransportMode.WIFI,
-                            lastError = reason,
+                            lastError = displayError,
                             statusDetail = null,
                         )
                     }
@@ -407,12 +414,14 @@ class UsbLinkForegroundService : Service() {
 
     private fun scheduleWifiReconnect(reason: String, groupLost: Boolean = false): Boolean {
         val request = activeWifiRequest
+        val vpnActive = dev.aurolink.app.wifi.WifiNetworkDiagnostics.isVpnActive(this)
         if (!WifiReconnectPolicy.shouldReconnect(
                 reason = reason,
                 stopping = stopping,
                 hasTarget = request != null,
                 attemptSoFar = wifiReconnectAttempts,
                 groupLost = groupLost,
+                vpnActive = vpnActive,
             )
         ) {
             return false
@@ -474,6 +483,17 @@ class UsbLinkForegroundService : Service() {
                         AppSettings.clearLastWifiCarIp(this@UsbLinkForegroundService)
                     }
                     if (!scheduleWifiReconnect(reason, groupLost = reason == "Wi-Fi Direct group lost")) {
+                        val vpnActive = dev.aurolink.app.wifi.WifiNetworkDiagnostics.isVpnActive(this@UsbLinkForegroundService)
+                        if (WifiReconnectPolicy.isLikelyVpnBlocked(reason, vpnActive)) {
+                            ConnectionStateHolder.update {
+                                it.copy(
+                                    phase = ConnectionPhase.ERROR,
+                                    transportMode = TransportMode.WIFI,
+                                    lastError = dev.aurolink.app.wifi.WifiNetworkDiagnostics.vpnBlockedWifiErrorMessage(),
+                                    statusDetail = null,
+                                )
+                            }
+                        }
                         stopSelfCleanly(resetToDisconnected = reason == "stopped by user", removeWifiGroup = true)
                     }
                 }

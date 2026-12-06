@@ -26,6 +26,7 @@ object CarHello {
     const val ANSWER = 0x70000011
     const val CARBITLINK_PACKAGE = "net.easyconn.carman.wws"
     private const val MAX_REPLY_BYTES = 64 * 1024
+    private val STATUS_FALSE_REGEX = Regex(""""status"\s*:\s*false""", RegexOption.IGNORE_CASE)
 
     /** Thread-safe cancellation handle that immediately closes any in-flight TCP socket. */
     class CancelHandle {
@@ -89,59 +90,96 @@ object CarHello {
         logger: DiagnosticLogger? = null,
         packageName: String = CARBITLINK_PACKAGE,
         port: Int = PORT,
-        maxAttempts: Int = 10,
+        maxAttempts: Int = 12,
         retryDelayMs: Long = 1_000L,
-        connectTimeoutMs: Int = 3_000,
-        readTimeoutMs: Int = 5_000,
+        connectTimeoutMs: Int = 2_000,
+        readTimeoutMs: Int = 4_000,
+        maxTotalDurationMs: Long = 20_000L,
+        networkBinder: ((Socket) -> Boolean)? = null,
         cancelHandle: CancelHandle? = null,
         isCancelled: () -> Boolean = { false },
         hasCarConnected: () -> Boolean = { false },
     ): Boolean {
         val payload = packet(packageName)
         val stopped = { isCancelled() || cancelHandle?.isCancelled == true }
+        val deadlineNs = if (maxTotalDurationMs > 0L) {
+            System.nanoTime() + maxTotalDurationMs * 1_000_000L
+        } else {
+            Long.MAX_VALUE
+        }
         repeat(maxAttempts) { index ->
             if (stopped() || hasCarConnected()) return hasCarConnected()
-            val attempt = index + 1
-            val socket = connectSocket(host, port, localAddress, connectTimeoutMs, logger, attempt, cancelHandle)
-            if (socket == null) {
-                if (attempt < maxAttempts && !stopped() && !hasCarConnected()) {
-                    try {
-                        Thread.sleep(retryDelayMs)
-                    } catch (_: InterruptedException) {
-                        return false
-                    }
-                }
-                return@repeat
+            val remainingMs = remainingBudgetMs(deadlineNs)
+            if (index > 0 && remainingMs <= 0L) {
+                logger?.log("CarHello budget (${maxTotalDurationMs}ms) exhausted after $index attempts to $host:$port")
+                return hasCarConnected()
             }
-            return try {
-                socket.use { s ->
-                    try {
-                        s.soTimeout = readTimeoutMs
-                        s.tcpNoDelay = true
-                        s.getOutputStream().write(payload)
-                        s.getOutputStream().flush()
-                        logger?.log("CarHello TX -> $host:$port (attempt $attempt, ${payload.size}B)")
-                        val reply = readReply(s.getInputStream())
-                        if (reply == null) {
-                            logger?.log("CarHello RX EOF from $host:$port")
+            val attempt = index + 1
+            val effectiveConnectMs = if (maxTotalDurationMs > 0L) {
+                connectTimeoutMs.coerceAtMost(remainingMs.coerceAtLeast(200L).toInt())
+            } else {
+                connectTimeoutMs
+            }
+            val socket = connectSocket(
+                host = host,
+                port = port,
+                localAddress = localAddress,
+                timeoutMs = effectiveConnectMs,
+                logger = logger,
+                attempt = attempt,
+                cancelHandle = cancelHandle,
+                networkBinder = networkBinder,
+            )
+            if (socket != null) {
+                val ok = try {
+                    socket.use { s ->
+                        try {
+                            s.soTimeout = readTimeoutMs
+                            s.tcpNoDelay = true
+                            s.getOutputStream().write(payload)
+                            s.getOutputStream().flush()
+                            logger?.log("CarHello TX -> $host:$port (attempt $attempt/$maxAttempts, ${payload.size}B)")
+                            val reply = readReply(s.getInputStream())
+                            if (reply == null) {
+                                logger?.log("CarHello RX EOF from $host:$port (attempt $attempt/$maxAttempts)")
+                                false
+                            } else {
+                                val preview = String(reply.body, Charsets.UTF_8)
+                                    .replace(Regex("\\s+"), " ")
+                                    .take(200)
+                                logger?.log("CarHello RX cmd=0x${"%08X".format(reply.command)} total=${reply.totalLen} body='$preview'")
+                                reply.command == ANSWER && !STATUS_FALSE_REGEX.containsMatchIn(preview)
+                            }
+                        } catch (e: IOException) {
+                            logger?.log("CarHello I/O error with $host:$port (attempt $attempt/$maxAttempts): ${e.message}")
                             false
-                        } else {
-                            val preview = String(reply.body, Charsets.UTF_8)
-                                .replace(Regex("\\s+"), " ")
-                                .take(200)
-                            logger?.log("CarHello RX cmd=0x${"%08X".format(reply.command)} total=${reply.totalLen} body='$preview'")
-                            reply.command == ANSWER
                         }
-                    } catch (e: IOException) {
-                        logger?.log("CarHello I/O error with $host:$port: ${e.message}")
-                        false
                     }
+                } finally {
+                    cancelHandle?.untrack(socket)
                 }
-            } finally {
-                cancelHandle?.untrack(socket)
+                if (ok || hasCarConnected()) return true
+            }
+            if (attempt < maxAttempts && !stopped() && !hasCarConnected()) {
+                val afterAttemptRemainingMs = remainingBudgetMs(deadlineNs)
+                if (afterAttemptRemainingMs <= 0L) {
+                    logger?.log("CarHello budget (${maxTotalDurationMs}ms) exhausted after attempt $attempt to $host:$port")
+                    return hasCarConnected()
+                }
+                val sleepMs = if (maxTotalDurationMs > 0L) retryDelayMs.coerceAtMost(afterAttemptRemainingMs) else retryDelayMs
+                try {
+                    Thread.sleep(sleepMs)
+                } catch (_: InterruptedException) {
+                    return hasCarConnected()
+                }
             }
         }
         return hasCarConnected()
+    }
+
+    private fun remainingBudgetMs(deadlineNs: Long): Long {
+        if (deadlineNs == Long.MAX_VALUE) return Long.MAX_VALUE
+        return ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
     }
 
     private fun connectSocket(
@@ -152,10 +190,12 @@ object CarHello {
         logger: DiagnosticLogger?,
         attempt: Int,
         cancelHandle: CancelHandle?,
+        networkBinder: ((Socket) -> Boolean)?,
     ): Socket? {
         if (localAddress != null) {
             val bound = Socket()
             cancelHandle?.track(bound)
+            runCatching { networkBinder?.invoke(bound) }
             try {
                 bound.bind(InetSocketAddress(localAddress, 0))
             } catch (e: BindException) {
@@ -180,7 +220,7 @@ object CarHello {
                 null
             }
         }
-        return connectUnbound(host, port, timeoutMs, logger, attempt, cancelHandle)
+        return connectUnbound(host, port, timeoutMs, logger, attempt, cancelHandle, networkBinder)
     }
 
     private fun connectUnbound(
@@ -190,9 +230,11 @@ object CarHello {
         logger: DiagnosticLogger?,
         attempt: Int,
         cancelHandle: CancelHandle?,
+        networkBinder: ((Socket) -> Boolean)?,
     ): Socket? {
         val unbound = Socket()
         cancelHandle?.track(unbound)
+        runCatching { networkBinder?.invoke(unbound) }
         return try {
             unbound.connect(InetSocketAddress(host, port), timeoutMs)
             unbound

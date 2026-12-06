@@ -318,4 +318,8 @@
     <string name="tls_connecting">AA: connecting to %1$s:%2$d</string>
     <string name="tls_handshake_failed">AA: no handshake with %1$s:%2$d</string>
     <string name="tls_connected">AA: TLS %1$s up</string>
+    <string name="wifi_vpn_warning_title">Active VPN detected</string>
+    <string name="wifi_vpn_warning_message">On Android, an active VPN often blocks local Wi-Fi Direct traffic to the head unit (192.168.49.x). Disable VPN or add AuroLink to your VPN split-tunnel exclusions.</string>
+    <string name="wifi_vpn_open_settings">VPN settings</string>
+    <string name="wifi_vpn_continue_anyway">Continue anyway</string>
 </resources>

@@ -151,15 +151,22 @@ class AaPreviewActivity : Activity() {
                     showHome()
                     return
                 }
-                val dec = AaVideoDecoder(config.resolution.width, config.resolution.height) {
-                    runOnUiThread {
-                        val s = surfaceView.holder.surface
-                        if (s != null && s.isValid && decoder != null) {
-                            runCatching { decoder?.start(s) }
-                            probe?.attachVideoSink { ts, nal -> decoder?.feed(ts, nal) }
+                val dec = AaVideoDecoder(
+                    width = config.resolution.width,
+                    height = config.resolution.height,
+                    onFatalError = {
+                        runOnUiThread {
+                            val s = surfaceView.holder.surface
+                            if (s != null && s.isValid && decoder != null) {
+                                runCatching { decoder?.start(s) }
+                                probe?.attachVideoSink { ts, nal -> decoder?.feed(ts, nal) }
+                            }
                         }
-                    }
-                }
+                    },
+                    onKeyFrameNeeded = {
+                        probe?.requestKeyFrame()
+                    },
+                )
                 val started = runCatching { dec.start(holder.surface) }.isSuccess
                 if (!started) {
                     dec.stop()

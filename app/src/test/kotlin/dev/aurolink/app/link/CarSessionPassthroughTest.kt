@@ -625,6 +625,50 @@ class CarSessionPassthroughTest {
         }
     }
 
+    @Test
+    fun `closing and reopening mirror data stream cycles AA video focus and requests fresh IDR`() {
+        val session = newSession()
+        val fakeProbe = mock(AaSessionProbe::class.java)
+        `when`(fakeProbe.isAlive).thenReturn(true)
+        `when`(fakeProbe.hasReceivedVideo).thenReturn(true)
+        setField(session, "ownedAaProbe", fakeProbe)
+        mockEncoders().use {
+            session.onCaptureConfig(capture(1920, 1080))
+            val firstStream = FakeStream(localId = 4)
+            session.onDataStreamOpen(firstStream)
+            setField(session, "framesSent", 100L)
+
+            // Car switches away (e.g. reverse camera) -> close active tcp:10920 -> NATIVE video focus
+            session.onDataStreamClosed(firstStream)
+            verify(fakeProbe).setVideoFocus(false)
+
+            // Car returns and opens a new tcp:10920 -> request fresh IDR before Rule B timeout
+            val secondStream = FakeStream(localId = 6)
+            session.onDataStreamOpen(secondStream)
+            verify(fakeProbe).requestKeyFrame()
+        }
+    }
+
+    @Test
+    fun `closing a stale data stream does not pause video focus for the active stream`() {
+        val session = newSession()
+        val fakeProbe = mock(AaSessionProbe::class.java)
+        `when`(fakeProbe.isAlive).thenReturn(true)
+        `when`(fakeProbe.hasReceivedVideo).thenReturn(true)
+        setField(session, "ownedAaProbe", fakeProbe)
+        mockEncoders().use {
+            session.onCaptureConfig(capture(1920, 1080))
+            val oldStream = FakeStream(localId = 4)
+            val newStream = FakeStream(localId = 6)
+            session.onDataStreamOpen(oldStream)
+            session.onDataStreamOpen(newStream)
+
+            session.onDataStreamClosed(oldStream)
+
+            verify(fakeProbe, never()).setVideoFocus(false)
+        }
+    }
+
     private fun release(session: CarSession) {
         CarSession::class.java.getDeclaredMethod("release").apply { isAccessible = true }.invoke(session)
     }

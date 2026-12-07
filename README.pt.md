@@ -22,7 +22,7 @@ Compatível com veículos equipados com multimídia CarbitLink / EasyConnection 
 
 👉 **[Baixar a versão mais recente do AuroLink (APK) em Releases](https://github.com/ErmolinSA/AuroLink/releases)**
 
-> Escolha o arquivo **`AuroLink-0.0.3-beta-release.apk`** (compilação oficial assinada, pacote `dev.aurolink.app`).  
+> Escolha o arquivo **`AuroLink-0.0.4-beta-release.apk`** (compilação oficial assinada, pacote `dev.aurolink.app`).  
 > Requer **Android 10 ou superior** e **Android Auto** instalado (geralmente já vem nativo no Android).
 
 ---
@@ -30,7 +30,7 @@ Compatível com veículos equipados com multimídia CarbitLink / EasyConnection 
 ## Configuração em 3 minutos (passo a passo)
 
 ### Passo 1. Instalar o APK
-1. Baixe o arquivo `AuroLink-0.0.3-beta-release.apk` no celular e abra-o.
+1. Baixe o arquivo `AuroLink-0.0.4-beta-release.apk` no celular e abra-o.
 2. Se o Android pedir permissão para instalar pelo navegador ou Telegram, ative **"Permitir desta fonte"**.
 3. **Por que aparece um aviso do Google Play Protect?**  
    Como o aplicativo é distribuído diretamente no GitHub (fora da Google Play), o Android exibe o aviso padrão para qualquer APK externo. Todo o código-fonte do AuroLink é aberto neste repositório.  

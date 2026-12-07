@@ -78,6 +78,12 @@ class AaSessionProbe(
         private const val TAG = "AaSessionProbe"
         private const val SHUTDOWN_ACK_TIMEOUT_MS = 1_200L
         private const val SENSOR_NIGHT_MODE = 10L
+        internal const val MAX_CACHED_GOP_FRAMES = 60
+        private const val MAX_CACHED_GOP_BYTES = 2 * 1024 * 1024
+        private const val KEYFRAME_REQUEST_COOLDOWN_MS = 3_000L
+        private const val KEYFRAME_FOCUS_CYCLE_MS = 150L
+        private const val VIDEO_FOCUS_PROJECTED = 1
+        private const val VIDEO_FOCUS_NATIVE = 2
 
         @android.annotation.SuppressLint("StaticFieldLeak") // holds applicationContext only
         @Volatile
@@ -199,6 +205,20 @@ class AaSessionProbe(
     @Volatile
     private var cachedKeyframe: ByteArray? = null
 
+    // Gap-free GOP cache from the latest IDR through up to MAX_CACHED_GOP_FRAMES / 2MB,
+    // mutated and read exclusively on [mediaExecutor] so replays never duplicate or skip
+    // live frames and stale IDRs from minutes ago are never paired with mismatched P-frames.
+    private val cachedGop = ArrayDeque<Pair<Long, ByteArray>>()
+    private var cachedGopBytes = 0
+    private var cachedGopComplete = false
+    private var cachedGopOverflowed = false
+
+    private val focusLock = Any()
+    private val focusGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    private var keyFrameCycleInFlight = false
+    @Volatile
+    private var lastKeyFrameRequestAtMs = Long.MIN_VALUE
+
     /** Monotonic elapsedRealtime of the last video DATA frame actually received -- the watchdog's stall signal. */
     @Volatile
     var lastVideoFrameAt: Long = 0L
@@ -207,21 +227,30 @@ class AaSessionProbe(
     var isConnectionActive: Boolean = false
         private set
     @Volatile
-    var videoFocusMode: Int = 1
+    var videoFocusMode: Int = VIDEO_FOCUS_PROJECTED
         private set
     @Volatile var hasReceivedVideo: Boolean = false
         private set
 
     /**
-     * Atomically installs [sink] and replays cached SPS/PPS + last keyframe on [mediaExecutor]
-     * so live P-frames can never race ahead of codec config and UI callers never block on MediaCodec.
+     * Atomically installs [sink] and replays cached SPS/PPS + complete GOP (if still gap-free)
+     * on [mediaExecutor]. Once the GOP has moved past the cache cap, never replays a stale IDR
+     * (which would datamosh against live P-frames); instead requests a fresh IDR from Gearhead.
      */
     fun attachVideoSink(sink: (timestampUs: Long, nal: ByteArray) -> Unit) {
         if (!executeSafe(mediaExecutor) {
                 rawVideoSink = null
                 videoSink = sink
                 cachedCodecConfig?.let { sink(0L, it) }
-                cachedKeyframe?.let { sink(0L, it) }
+                if (cachedGopComplete && cachedGop.isNotEmpty()) {
+                    for ((ts, nal) in cachedGop) {
+                        sink(ts, nal)
+                    }
+                } else if (!cachedGopOverflowed) {
+                    cachedKeyframe?.let { sink(0L, it) }
+                } else if (hasReceivedVideo) {
+                    requestKeyFrame()
+                }
             }
         ) {
             rawVideoSink = null
@@ -231,14 +260,13 @@ class AaSessionProbe(
 
     /**
      * Atomically installs [sink] for Direct H.264 Passthrough, clears any decoded
-     * [videoSink], and replays cached SPS/PPS + last IDR on [mediaExecutor].
+     * [videoSink], and replays cached SPS/PPS + complete GOP on [mediaExecutor].
      */
     fun attachRawVideoSink(sink: (isConfig: Boolean, nal: ByteArray, isKey: Boolean) -> Unit) {
         if (!executeSafe(mediaExecutor) {
                 videoSink = null
                 rawVideoSink = sink
-                cachedCodecConfig?.let { sink(true, it, false) }
-                cachedKeyframe?.let { sink(false, it, true) }
+                replayCachedRawOnMediaThread(sink)
             }
         ) {
             videoSink = null
@@ -255,11 +283,35 @@ class AaSessionProbe(
         }
     }
 
-    /** Replays cached SPS/PPS and initial IDR to [sink] on [mediaExecutor] (used on cold tcp:10920 open). */
+    /** Replays cached SPS/PPS and gap-free GOP to [sink] on [mediaExecutor] (used on cold tcp:10920 open). */
     fun replayCachedRawVideoTo(sink: (isConfig: Boolean, nal: ByteArray, isKey: Boolean) -> Unit) {
         executeSafe(mediaExecutor) {
-            cachedCodecConfig?.let { sink(true, it, false) }
+            replayCachedRawOnMediaThread(sink)
+        }
+    }
+
+    private fun replayCachedRawOnMediaThread(sink: (isConfig: Boolean, nal: ByteArray, isKey: Boolean) -> Unit) {
+        cachedCodecConfig?.let { sink(true, it, false) }
+        if (cachedGopComplete && cachedGop.isNotEmpty()) {
+            var first = true
+            for ((_, nal) in cachedGop) {
+                sink(false, nal, first)
+                first = false
+            }
+        } else if (!cachedGopOverflowed) {
             cachedKeyframe?.let { sink(false, it, true) }
+        }
+    }
+
+    internal fun recordVideoCodecConfigForTest(config: ByteArray) {
+        if (!executeSafe(mediaExecutor) { cacheVideoCodecConfig(config) }) {
+            cacheVideoCodecConfig(config)
+        }
+    }
+
+    internal fun recordVideoFrameForTest(timestampUs: Long, frame: ByteArray, isKey: Boolean) {
+        if (!executeSafe(mediaExecutor) { cacheVideoFrame(timestampUs, frame, isKey) }) {
+            cacheVideoFrame(timestampUs, frame, isKey)
         }
     }
 
@@ -326,6 +378,43 @@ class AaSessionProbe(
     private fun cacheVideoCodecConfig(config: ByteArray) {
         cachedCodecConfig = config
         cachedKeyframe = null
+        cachedGop.clear()
+        cachedGopBytes = 0
+        cachedGopComplete = false
+        cachedGopOverflowed = false
+    }
+
+    private fun cacheVideoFrame(timestampUs: Long, frame: ByteArray, isKey: Boolean) {
+        if (isKey) {
+            cachedKeyframe = frame
+            cachedGop.clear()
+            cachedGop.addLast(timestampUs to frame)
+            cachedGopBytes = frame.size
+            cachedGopComplete = true
+            cachedGopOverflowed = false
+        } else if (cachedGopComplete) {
+            if (cachedGop.size < MAX_CACHED_GOP_FRAMES && cachedGopBytes + frame.size <= MAX_CACHED_GOP_BYTES) {
+                cachedGop.addLast(timestampUs to frame)
+                cachedGopBytes += frame.size
+            } else {
+                // GOP exceeded cache budget; drop stale IDR so a new decoder never decodes
+                // live P-frames against an unrelated old reference frame.
+                cachedGop.clear()
+                cachedGopBytes = 0
+                cachedGopComplete = false
+                cachedGopOverflowed = true
+                cachedKeyframe = null
+            }
+        }
+    }
+
+    private fun clearVideoCache() {
+        cachedCodecConfig = null
+        cachedKeyframe = null
+        cachedGop.clear()
+        cachedGopBytes = 0
+        cachedGopComplete = false
+        cachedGopOverflowed = false
     }
 
     @Suppress("DEPRECATION")
@@ -458,6 +547,106 @@ class AaSessionProbe(
     /** Single-finger convenience overload -- same as `sendTouch(listOf(Triple(x,y,pointerId)), 0, action)`. */
     fun sendTouch(x: Int, y: Int, action: Int, pointerId: Int = 0) {
         sendTouch(listOf(Triple(x, y, pointerId)), 0, action)
+    }
+
+    /**
+     * Notifies Android Auto whether the car screen is currently displaying projected video
+     * ([projected] = true -> VIDEO_FOCUS_PROJECTED) or native car UI such as reverse camera / menu
+     * ([projected] = false -> VIDEO_FOCUS_NATIVE). Independent of audio focus.
+     */
+    fun setVideoFocus(projected: Boolean) {
+        val channel = activeChannel ?: return
+        val mode = if (projected) VIDEO_FOCUS_PROJECTED else VIDEO_FOCUS_NATIVE
+        synchronized(focusLock) {
+            focusGeneration.incrementAndGet()
+            keyFrameCycleInFlight = false
+            val previous = videoFocusMode
+            videoFocusMode = mode
+            if (projected && previous == VIDEO_FOCUS_NATIVE) {
+                lastVideoFrameAt = monotonicNowMs()
+            }
+        }
+        executeSafe(touchExecutor) {
+            sendUnsolicitedVideoFocus(channel, mode)
+        }
+    }
+
+    /**
+     * Requests a fresh H.264 IDR keyframe from Android Auto without tearing down the session.
+     * Restoring PROJECTED from NATIVE prompts Gearhead to emit SPS/PPS + IDR; if already
+     * PROJECTED, performs a brief rate-limited NATIVE -> PROJECTED focus cycle.
+     */
+    fun requestKeyFrame() {
+        val channel = activeChannel ?: return
+        val now = monotonicNowMs()
+        val gen: Int
+        val restoreFromNativeOnly: Boolean
+        synchronized(focusLock) {
+            if (keyFrameCycleInFlight) return
+            if (videoFocusMode == VIDEO_FOCUS_NATIVE) {
+                lastKeyFrameRequestAtMs = now
+                focusGeneration.incrementAndGet()
+                videoFocusMode = VIDEO_FOCUS_PROJECTED
+                lastVideoFrameAt = now
+                restoreFromNativeOnly = true
+                gen = 0
+            } else {
+                if (lastKeyFrameRequestAtMs != Long.MIN_VALUE && now - lastKeyFrameRequestAtMs < KEYFRAME_REQUEST_COOLDOWN_MS) {
+                    return
+                }
+                lastKeyFrameRequestAtMs = now
+                keyFrameCycleInFlight = true
+                gen = focusGeneration.incrementAndGet()
+                restoreFromNativeOnly = false
+            }
+        }
+        if (restoreFromNativeOnly) {
+            executeSafe(touchExecutor) {
+                sendUnsolicitedVideoFocus(channel, VIDEO_FOCUS_PROJECTED)
+            }
+            return
+        }
+        val queued = executeSafe(touchExecutor) {
+            try {
+                if (focusGeneration.get() != gen || activeChannel !== channel) return@executeSafe
+                sendUnsolicitedVideoFocus(channel, VIDEO_FOCUS_NATIVE)
+                try {
+                    Thread.sleep(KEYFRAME_FOCUS_CYCLE_MS)
+                } catch (_: InterruptedException) {
+                    return@executeSafe
+                }
+                if (focusGeneration.get() != gen || activeChannel !== channel || !running.get()) return@executeSafe
+                synchronized(focusLock) {
+                    if (focusGeneration.get() != gen) return@executeSafe
+                    videoFocusMode = VIDEO_FOCUS_PROJECTED
+                    lastVideoFrameAt = monotonicNowMs()
+                }
+                sendUnsolicitedVideoFocus(channel, VIDEO_FOCUS_PROJECTED)
+            } finally {
+                synchronized(focusLock) {
+                    if (focusGeneration.get() == gen) keyFrameCycleInFlight = false
+                }
+            }
+        }
+        if (!queued) {
+            synchronized(focusLock) {
+                if (focusGeneration.get() == gen) keyFrameCycleInFlight = false
+            }
+        }
+    }
+
+    private fun monotonicNowMs(): Long =
+        runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.currentTimeMillis() }
+
+    private fun sendUnsolicitedVideoFocus(channel: AaTlsChannel, mode: Int) {
+        val focus = AaProtobuf.Writer().int(1, mode).bool(2, true).build()
+        runCatching {
+            channel.sendChannelSpecific(
+                AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO,
+                AaFraming.MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION,
+                focus,
+            )
+        }.onFailure { Log.w(TAG, "sendUnsolicitedVideoFocus($mode) failed", it) }
     }
 
     /** Sends one hardware key press (down + up) on INPUT_SOURCE. */
@@ -625,7 +814,13 @@ class AaSessionProbe(
     /** @return true if a full session ran (handshake + observation) rather than failing. */
     private fun attemptOnce(): Boolean {
         hasReceivedVideo = false
-        videoFocusMode = 1
+        synchronized(focusLock) {
+            videoFocusMode = VIDEO_FOCUS_PROJECTED
+            focusGeneration.incrementAndGet()
+            keyFrameCycleInFlight = false
+            lastKeyFrameRequestAtMs = Long.MIN_VALUE
+        }
+        if (!executeSafe(mediaExecutor) { clearVideoCache() }) clearVideoCache()
         avAckSession.clear()
         micSessionSeq = 0
         activeMicSessionId = 0
@@ -795,10 +990,14 @@ class AaSessionProbe(
                         val focusReason = fields.firstOrNull { it.number == 3 }?.varint ?: 0L
                         logger.log("RX VIDEO_FOCUS_REQUEST on ${AaFraming.channelName(message.channelId)} " +
                             "mode=$focusMode reason=$focusReason")
-                        val previousFocusMode = videoFocusMode
-                        videoFocusMode = focusMode.toInt()
-                        if (previousFocusMode == 2 && videoFocusMode != 2) {
-                            lastVideoFrameAt = SystemClock.elapsedRealtime()
+                        synchronized(focusLock) {
+                            val previousFocusMode = videoFocusMode
+                            focusGeneration.incrementAndGet()
+                            keyFrameCycleInFlight = false
+                            videoFocusMode = focusMode.toInt()
+                            if (previousFocusMode == 2 && videoFocusMode != 2) {
+                                lastVideoFrameAt = SystemClock.elapsedRealtime()
+                            }
                         }
                         val indication = AaProtobuf.Writer().int(1, focusMode.toInt()).bool(2, false).build()
                         channel.sendChannelSpecific(message.channelId, AaFraming.MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION, indication)
@@ -853,10 +1052,10 @@ class AaSessionProbe(
                             for (i in 0 until 8) ts = (ts shl 8) or (chBody[i].toLong() and 0xFF)
                             val frame = chBody.copyOfRange(8, chBody.size)
                             val isKey = containsIdr(frame)
-                            if (isKey) cachedKeyframe = frame
                             lastVideoFrameAt = SystemClock.elapsedRealtime()
                             hasReceivedVideo = true
                             executeSafe(mediaExecutor, task = {
+                                cacheVideoFrame(ts, frame, isKey)
                                 val raw = rawVideoSink
                                 if (raw != null) raw(false, frame, isKey) else videoSink?.invoke(ts, frame)
                             }, after = { sendAvAck(channel, message.channelId) })
@@ -866,8 +1065,8 @@ class AaSessionProbe(
                     } else if (chId == AaFraming.MSG_MEDIA_CODEC_CONFIG && message.channelId == AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO) {
                         logger.log("RX MEDIA_CODEC_CONFIG on MEDIA_SINK_VIDEO (${chBody.size}B)")
                         if (chBody.isNotEmpty()) {
-                            cacheVideoCodecConfig(chBody)
                             executeSafe(mediaExecutor, task = {
+                                cacheVideoCodecConfig(chBody)
                                 val raw = rawVideoSink
                                 if (raw != null) raw(true, chBody, false) else videoSink?.invoke(0L, chBody)
                             }, after = { sendAvAck(channel, message.channelId) })
@@ -1095,10 +1294,13 @@ class AaSessionProbe(
             isConnectionActive = false
             activeChannel = null
             negotiatedConfig = null
-            cachedCodecConfig = null
-            cachedKeyframe = null
+            synchronized(focusLock) {
+                focusGeneration.incrementAndGet()
+                keyFrameCycleInFlight = false
+                videoFocusMode = VIDEO_FOCUS_PROJECTED
+            }
+            if (!executeSafe(mediaExecutor) { clearVideoCache() }) clearVideoCache()
             hasReceivedVideo = false
-            videoFocusMode = 1
             avAckSession.clear()
             audioFocusController?.stop()
             audioFocusController = null

@@ -191,4 +191,142 @@ class AaSessionProbeEnhancementsTest {
         assertEquals(0L, response.first { it.number == 1 }.varint)
         assertEquals(3L, response.first { it.number == 2 }.varint)
     }
+
+    @Test
+    fun `cold-start GOP cache replays SPS PPS plus IDR and subsequent P-frames without gaps`() {
+        val probe = AaSessionProbe(RuntimeEnvironment.getApplication())
+        val sps = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x00, 0x2A)
+        val idr = byteArrayOf(0, 0, 0, 1, 0x65, 0x01)
+        val p1 = byteArrayOf(0, 0, 0, 1, 0x41, 0x02)
+        val p2 = byteArrayOf(0, 0, 0, 1, 0x41, 0x03)
+
+        probe.recordVideoCodecConfigForTest(sps)
+        probe.recordVideoFrameForTest(100L, idr, isKey = true)
+        probe.recordVideoFrameForTest(133L, p1, isKey = false)
+        probe.recordVideoFrameForTest(166L, p2, isKey = false)
+
+        val replayed = mutableListOf<Triple<Boolean, ByteArray, Boolean>>()
+        val latch = CountDownLatch(4)
+        probe.replayCachedRawVideoTo { isConfig, nal, isKey ->
+            replayed += Triple(isConfig, nal, isKey)
+            latch.countDown()
+        }
+
+        assertTrue("Expected full gap-free GOP replay (config + IDR + 2 P-frames)", latch.await(2, TimeUnit.SECONDS))
+        assertEquals(4, replayed.size)
+        assertEquals(true, replayed[0].first)
+        assertEquals(sps.toList(), replayed[0].second.toList())
+        assertEquals(true, replayed[1].third)
+        assertEquals(idr.toList(), replayed[1].second.toList())
+        assertEquals(false, replayed[2].third)
+        assertEquals(p1.toList(), replayed[2].second.toList())
+        assertEquals(false, replayed[3].third)
+        assertEquals(p2.toList(), replayed[3].second.toList())
+    }
+
+    @Test
+    fun `overflowed GOP invalidates stale IDR so attachVideoSink never replays mismatched reference frame`() {
+        val probe = AaSessionProbe(RuntimeEnvironment.getApplication())
+        val sps = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x00, 0x2A)
+        val staleIdr = byteArrayOf(0, 0, 0, 1, 0x65, 0x10)
+        val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 0x20)
+
+        probe.recordVideoCodecConfigForTest(sps)
+        probe.recordVideoFrameForTest(100L, staleIdr, isKey = true)
+        repeat(AaSessionProbe.MAX_CACHED_GOP_FRAMES + 5) { idx ->
+            probe.recordVideoFrameForTest(133L + idx * 16L, pFrame, isKey = false)
+        }
+
+        val received = mutableListOf<Pair<Long, ByteArray>>()
+        val configLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(1)
+        probe.attachVideoSink { ts, nal ->
+            received += ts to nal
+            configLatch.countDown()
+        }
+        // Drain mediaExecutor with a second task so any unexpected extra frames would already be delivered.
+        probe.replayCachedRawVideoTo { _, _, _ -> }
+        val drain = AaSessionProbe::class.java.getDeclaredField("mediaExecutor")
+            .apply { isAccessible = true }.get(probe) as java.util.concurrent.ExecutorService
+        drain.execute { doneLatch.countDown() }
+
+        assertTrue(configLatch.await(2, TimeUnit.SECONDS))
+        assertTrue(doneLatch.await(2, TimeUnit.SECONDS))
+        assertEquals("Only SPS/PPS must be replayed once the cached GOP has overflowed", 1, received.size)
+        assertEquals(sps.toList(), received[0].second.toList())
+    }
+
+    @Test
+    fun `setVideoFocus sends unsolicited NATIVE and PROJECTED notifications on video channel`() {
+        val probe = AaSessionProbe(RuntimeEnvironment.getApplication())
+        val channel = org.mockito.Mockito.mock(AaTlsChannel::class.java)
+        AaSessionProbe::class.java.getDeclaredField("activeChannel").apply {
+            isAccessible = true
+            set(probe, channel)
+        }
+
+        val sentPayloads = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
+        val latch = CountDownLatch(2)
+        org.mockito.Mockito.doAnswer { inv ->
+            sentPayloads += (inv.arguments[2] as ByteArray).copyOf()
+            latch.countDown()
+            null
+        }.`when`(channel).sendChannelSpecific(
+            org.mockito.Mockito.eq(AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO),
+            org.mockito.Mockito.eq(AaFraming.MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION),
+            anyByteArray(),
+        )
+
+        probe.setVideoFocus(projected = false)
+        probe.setVideoFocus(projected = true)
+
+        assertTrue("Expected NATIVE and PROJECTED focus notifications", latch.await(2, TimeUnit.SECONDS))
+        assertEquals(2, sentPayloads.size)
+        val nativeFields = AaProtobuf.parse(sentPayloads[0])
+        assertEquals(2L, nativeFields.first { it.number == 1 }.varint)
+        assertEquals(1L, nativeFields.first { it.number == 2 }.varint) // unsolicited = true
+        val projectedFields = AaProtobuf.parse(sentPayloads[1])
+        assertEquals(1L, projectedFields.first { it.number == 1 }.varint)
+        assertEquals(1L, projectedFields.first { it.number == 2 }.varint) // unsolicited = true
+        assertEquals(1, probe.videoFocusMode)
+    }
+
+    @Test
+    fun `requestKeyFrame cycles NATIVE then PROJECTED when already projected and rate limits repeats`() {
+        val probe = AaSessionProbe(RuntimeEnvironment.getApplication())
+        val channel = org.mockito.Mockito.mock(AaTlsChannel::class.java)
+        AaSessionProbe::class.java.getDeclaredField("activeChannel").apply {
+            isAccessible = true
+            set(probe, channel)
+        }
+        AaSessionProbe::class.java.getDeclaredField("running").apply {
+            isAccessible = true
+            (get(probe) as java.util.concurrent.atomic.AtomicBoolean).set(true)
+        }
+
+        val modes = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val latch = CountDownLatch(2)
+        org.mockito.Mockito.doAnswer { inv ->
+            val fields = AaProtobuf.parse(inv.arguments[2] as ByteArray)
+            modes += fields.first { it.number == 1 }.varint
+            latch.countDown()
+            null
+        }.`when`(channel).sendChannelSpecific(
+            org.mockito.Mockito.eq(AaServiceDiscovery.CHANNEL_MEDIA_SINK_VIDEO),
+            org.mockito.Mockito.eq(AaFraming.MSG_MEDIA_VIDEO_FOCUS_NOTIFICATION),
+            anyByteArray(),
+        )
+
+        probe.requestKeyFrame()
+        // Immediate duplicate call must be rate-limited.
+        probe.requestKeyFrame()
+
+        assertTrue("Expected NATIVE -> PROJECTED focus cycle", latch.await(2, TimeUnit.SECONDS))
+        assertEquals(listOf(2L, 1L), modes.toList())
+    }
+
+    private fun anyByteArray(): ByteArray {
+        org.mockito.Mockito.any<ByteArray>()
+        return ByteArray(0)
+    }
 }

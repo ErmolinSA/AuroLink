@@ -39,7 +39,7 @@ class CarVideoEncoder(
             setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / safeFps)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatPreviousFrameAfterUs(safeFps))
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
             setInteger(MediaFormat.KEY_LEVEL, levelFor(width, height, safeFps))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -189,6 +189,17 @@ class CarVideoEncoder(
 
     companion object {
         private const val TAG = "CarVideoEncoder"
+        private const val REPEAT_PREVIOUS_FRAME_AFTER_US = 100_000L
+
+        /**
+         * Static-screen keepalive interval for [MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER].
+         * Must stay well above a 30fps AA / VirtualDisplay cadence (~33.3ms) so
+         * GraphicBufferSource's repeat timer never injects synthetic frames between live
+         * SurfaceFlinger frames (which triggered backward-timestamp drops and 65fps queue
+         * flooding in ENCODER mode), yet well below CarSession's 500ms starvation threshold.
+         */
+        internal fun repeatPreviousFrameAfterUs(@Suppress("UNUSED_PARAMETER") fps: Int): Long =
+            REPEAT_PREVIOUS_FRAME_AFTER_US
 
         /**
          * Confirmed from a real log (chatgpt-status.md "Level mismatch"

@@ -798,19 +798,23 @@ class CarSession(
                     presentationDecoder?.stop()
                     aaDecoder?.stop()
                     val dec = AaVideoDecoder(
-                        aaConfig.resolution.width,
-                        aaConfig.resolution.height,
-                    ) { err ->
-                        logger.log("AA video decoder error (${err.message}); recreating decoder")
-                        aaWatchdog.post {
-                            if (!released && surface.isValid && aaDecoder === presentationDecoder) {
-                                val current = aaDecoder
-                                if (current != null && runCatching { current.start(surface) }.isSuccess) {
-                                    myProbe?.attachVideoSink { ts, nal -> current.feed(ts, nal) }
+                        width = aaConfig.resolution.width,
+                        height = aaConfig.resolution.height,
+                        onFatalError = { err ->
+                            logger.log("AA video decoder error (${err.message}); recreating decoder")
+                            aaWatchdog.post {
+                                if (!released && surface.isValid && aaDecoder === presentationDecoder) {
+                                    val current = aaDecoder
+                                    if (current != null && runCatching { current.start(surface) }.isSuccess) {
+                                        myProbe?.attachVideoSink { ts, nal -> current.feed(ts, nal) }
+                                    }
                                 }
                             }
-                        }
-                    }
+                        },
+                        onKeyFrameNeeded = {
+                            myProbe?.requestKeyFrame()
+                        },
+                    )
                     val started = runCatching { dec.start(surface) }
                         .onFailure { logger.log("AA video decoder start failed: $it") }
                         .isSuccess
@@ -1129,18 +1133,35 @@ class CarSession(
         logger.log("data stream open (mode=$videoSourceMode, coldReplay=$replayColdStart, ruleB=$armRuleB); encoded so far=$framesEncoded")
         ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.STREAMING) }
         if (videoSourceMode == VideoSourceMode.ENCODER) {
+            if (display.mode == CarDisplay.Mode.AA) {
+                probe?.setVideoFocus(projected = true)
+            }
             encoder?.requestKeyFrame()
         } else if (replayColdStart) {
+            if (probe?.videoFocusMode == 2) {
+                probe.setVideoFocus(projected = true)
+            }
             probe?.replayCachedRawVideoTo(::onAaPassthroughFrame)
         } else if (armRuleB) {
+            probe?.requestKeyFrame()
             aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
             aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
         }
     }
 
     override fun onDataStreamClosed(stream: MirrorStream) {
-        synchronized(frameLock) { if (dataStream === stream) dataStream = null }
+        val closedActive = synchronized(frameLock) {
+            if (dataStream === stream) {
+                dataStream = null
+                true
+            } else {
+                false
+            }
+        }
         logger.log("data stream closed; requests=$frameRequests sent=$framesSent encoded=$framesEncoded")
+        if (closedActive && !released && display.mode == CarDisplay.Mode.AA) {
+            activeAaProbe()?.setVideoFocus(projected = false)
+        }
     }
 
     override fun onFrameRequested(stream: MirrorStream) {
@@ -1177,6 +1198,7 @@ class CarSession(
             Unit
         }
         if (armRuleBOnResume) {
+            activeAaProbe()?.requestKeyFrame()
             aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
             aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
         }
@@ -1405,6 +1427,7 @@ class CarSession(
         if (cancelRuleB) {
             aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
         } else if (armRuleB) {
+            activeAaProbe()?.requestKeyFrame()
             aaWatchdog.removeCallbacks(passthroughIdrTimeoutRunnable)
             aaWatchdog.postDelayed(passthroughIdrTimeoutRunnable, PASSTHROUGH_IDR_TIMEOUT_MS)
         }
